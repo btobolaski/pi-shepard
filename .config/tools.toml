@@ -1,0 +1,5 @@
+[commands]
+lint = ["true"]
+test = ["true"]
+build = ["true"]
+format = ["treefmt"]
