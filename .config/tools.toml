@@ -1,5 +1,5 @@
 [commands]
-lint = ["true"]
-test = ["true"]
-build = ["true"]
+lint = ["pnpm", "build"]
+test = ["pnpm", "test"]
+build = ["pnpm", "build"]
 format = ["treefmt"]

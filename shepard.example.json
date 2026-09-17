@@ -1,0 +1,34 @@
+{
+  "permissionExtension": "/home/brendan/.pi/agent/git/github.com/btobolaski/pi-packages/packages/pi-permission-system/src/index.ts",
+  "agents": {
+    "reader": {
+      "instructions": "Inspect the requested files without editing. Ask the parent when clarification is needed. Report progress with shepard_contact and finish with shepard_complete.",
+      "model": "provider/model-id",
+      "tools": ["read", "grep", "find", "ls"],
+      "extensions": []
+    }
+  },
+  "workflows": {
+    "inspect_readme": {
+      "agent": "reader",
+      "prompt": "Inspect the supplied documentation path. Report whether it clearly explains how to run the project and summarize missing instructions.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path"],
+        "properties": {
+          "path": { "type": "string", "enum": ["README.md"] }
+        }
+      },
+      "output": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["clear", "summary"],
+        "properties": {
+          "clear": { "type": "boolean" },
+          "summary": { "type": "string", "minLength": 1, "maxLength": 4000 }
+        }
+      }
+    }
+  }
+}

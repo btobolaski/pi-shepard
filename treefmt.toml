@@ -1,7 +1,9 @@
-[formatter.md]
+excludes = ["node_modules/**"]
+
+[formatter.prettier]
 command = "prettier"
-options = ["--prose-wrap", "always", "--print-width", "120", "--write"]
-includes = ["*.md"]
+options = ["--write"]
+includes = ["*.ts", "*.json", "*.yaml", "*.md"]
 
 [formatter.nix]
 command = "alejandra"
@@ -11,4 +13,3 @@ includes = ["*.nix"]
 command = "taplo"
 options = ["format"]
 includes = ["*.toml"]
-excludes = ["crates/my-workspace-hack/Cargo.toml"]
