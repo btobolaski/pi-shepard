@@ -4,6 +4,8 @@
 
 This is a basic record of the discussion so far, not a complete or approved implementation specification.
 
+Superseded by the [approved initial-version specifications](openspec/changes/initial-version/specs/).
+
 ## Agents and workflows
 
 The operator explicitly clarified the following distinction:

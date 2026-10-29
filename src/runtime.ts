@@ -1,0 +1,1084 @@
+import { randomUUID } from "node:crypto";
+import type { Socket } from "node:net";
+import { Catalog, validate, type AgentDefinition, type WorkflowDefinition } from "./catalog.ts";
+import {
+  listen,
+  socketRpc,
+  waitFor,
+  type Binding,
+  type Channel,
+  type ChildMethods,
+  type ParentMethods,
+} from "./bridge.ts";
+import type { PaneAdapter } from "./herdr.ts";
+import {
+  terminal,
+  jsonValue,
+  isReference,
+  parseRecord,
+  type Progress,
+  type Question,
+  errorText,
+  type TaskDetail,
+  type Task,
+  type TaskState,
+  type TaskRecord,
+  type ChildTask,
+  type WorkflowTask,
+  type Json,
+  type RunOutcome,
+  type TaskSummary,
+  type WorkflowContext,
+} from "./types.ts";
+
+type ChildResource = {
+  identity: Omit<Binding, "endpoint">;
+  controller: AbortController;
+  paneId?: string;
+  listener?: Awaited<ReturnType<typeof listen>>;
+  binding?: { channel: Channel<ChildMethods>; ready: boolean };
+  candidate?: Channel<ChildMethods>;
+  launch?: { agent: AgentDefinition; directory: string };
+  prompt?: string;
+  initialized: boolean;
+  dispatched: boolean;
+  launching?: Promise<void>;
+  releasing?: Promise<void>;
+  disposal?: Promise<void>;
+};
+function throwFailures(results: PromiseSettledResult<unknown>[]): void {
+  const errors = results.flatMap((result) => (result.status === "rejected" ? [result.reason] : []));
+  if (errors.length) throw new AggregateError(errors, errors.map(errorText).join("; "), { cause: errors[0] });
+}
+
+/** Native append/notification hooks authorize existing-task references at their handoff boundary. */
+export interface Host {
+  sessionId: string;
+  cwd: string;
+  instructionDirectory: string;
+  history(): unknown[];
+  visible(id: string): boolean;
+  record(entry: TaskRecord, initial?: boolean): boolean;
+  notify(
+    task: { taskId: string; status: Task["status"]; question?: Question; progress?: Progress },
+    triggerTurn: boolean,
+  ): void;
+  diagnostic(error: string): void;
+}
+export const HISTORY_TYPE = "shepard.task.v1";
+function stateOf(
+  task: TaskState &
+    Partial<Pick<Task, "activity" | "questions" | "progress">> & {
+      children?: string[];
+      connection?: ChildTask["connection"];
+    },
+): TaskState {
+  const {
+    children: _children,
+    activity: _activity,
+    questions: _questions,
+    progress: _progress,
+    connection: _connection,
+    ...state
+  } = task;
+  return state;
+}
+function replay(history: unknown[], sessionId: string, taskId?: string): Map<string, Task> {
+  const pending = new Map<
+    string,
+    {
+      state: TaskState;
+      questions: Map<string, Question>;
+      progress: Progress[];
+    }
+  >();
+  for (const value of history) {
+    const entry = parseRecord(value);
+    if (entry.parentSessionId !== sessionId || (taskId !== undefined && entry.taskId !== taskId)) continue;
+    const previous = pending.get(entry.taskId);
+    if (entry.kind === "child" || entry.kind === "workflow") {
+      pending.set(entry.taskId, {
+        state: stateOf(entry),
+        // Older native snapshots can contain collections; new records append them separately.
+        questions: entry.questions
+          ? new Map(entry.questions.map((question) => [question.questionId, question]))
+          : (previous?.questions ?? new Map()),
+        progress: entry.progress ? [...entry.progress] : (previous?.progress ?? []),
+      });
+    } else {
+      if (!previous) throw new Error("Native Shepard event has no task reference: " + entry.taskId);
+      if (entry.kind === "progress") previous.progress.push(entry.progress);
+      else previous.questions.set(entry.question.questionId, entry.question);
+    }
+  }
+  return new Map(
+    [...pending].map(([id, value]) => {
+      const task = {
+        ...value.state,
+        activity: "unknown" as const,
+        questions: [...value.questions.values()],
+        progress: value.progress,
+      };
+      return [id, task.kind === "child" ? { ...task, connection: "unknown" } : task];
+    }),
+  );
+}
+/** A retained module context holds this detachable cell, not its settled execution owner. */
+function workflowContext(signal: AbortSignal, run: WorkflowContext["run"]) {
+  let invoke: WorkflowContext["run"] | undefined = run;
+  return {
+    value: {
+      signal,
+      run(key: string, input: Parameters<WorkflowContext["run"]>[1]) {
+        if (invoke) return invoke(key, input);
+        const rejected = Promise.reject<RunOutcome>(new Error("Workflow is finalizing or has already settled"));
+        void rejected.catch(() => {});
+        return rejected;
+      },
+    },
+    detach() {
+      invoke = undefined;
+    },
+  };
+}
+/** Own execution across navigation; Pi's current branch selects its references. */
+export class Runtime {
+  private readonly tasks: Map<string, Task>;
+  private live = new Map<string, ChildResource>();
+  private disposal?: Promise<void>;
+  private readonly closing = new Map<string, Promise<void>>();
+  private coordinators = new Map<string, AbortController>();
+  private listeners = new Set<() => void>();
+  private lifetime = new AbortController();
+  private limit?: number;
+  private readonly host: Host;
+  private readonly catalog: Catalog;
+  private panes: PaneAdapter;
+  constructor(host: Host, catalog: Catalog, panes: PaneAdapter, history: unknown[] = []) {
+    this.host = host;
+    this.catalog = catalog;
+    this.panes = panes;
+    this.tasks = replay(history, host.sessionId);
+    for (const task of this.tasks.values()) {
+      if (task.kind === "child") {
+        this.save({ ...task, connection: "disconnected", activity: "unknown" }, []);
+        this.cancelQuestions(task.taskId);
+      } else if (!terminal(task))
+        this.save({
+          ...task,
+          status: "stopped",
+          cause: "coordinator_lost",
+          activity: "unknown",
+        });
+    }
+  }
+  private lookup(id: string): Task | undefined {
+    const owned = this.tasks.get(id);
+    if (owned) return owned;
+    const history = this.host.history();
+    if (
+      !history.some(
+        (value) => isReference(value) && value.taskId === id && value.parentSessionId === this.host.sessionId,
+      )
+    )
+      return undefined;
+    return replay(history, this.host.sessionId, id).get(id);
+  }
+  private owned(id: string): Task {
+    const task = this.lookup(id);
+    if (!task || task.parentSessionId !== this.host.sessionId) throw new Error("Unknown owned Shepard task: " + id);
+    return task;
+  }
+  private detail(id: string): TaskDetail {
+    const task = this.owned(id);
+    const children = new Set<string>();
+    if (task.kind === "workflow") {
+      const include = (child: Pick<TaskState, "taskId" | "parentSessionId" | "kind">) => {
+        if (
+          child.parentSessionId === this.host.sessionId &&
+          child.kind === "child" &&
+          "parentTaskId" in child &&
+          child.parentTaskId === id
+        )
+          children.add(child.taskId);
+      };
+      if (!this.coordinators.has(id))
+        for (const value of this.host.history()) if (isReference(value)) include(this.tasks.get(value.taskId) ?? value);
+      for (const child of this.tasks.values()) include(child);
+    }
+    return { ...task, children: [...children] };
+  }
+  private requireVisible(id: string): void {
+    if (!this.host.visible(id))
+      throw new Error(
+        (this.tasks.has(id) ? "Shepard task is absent from the current branch: " : "Unknown owned Shepard task: ") + id,
+      );
+  }
+  private visibleDetail(id: string): TaskDetail {
+    this.requireVisible(id);
+    const task = this.detail(id);
+    return { ...task, children: task.children.filter((child) => this.host.visible(child)) };
+  }
+  get(id: string): TaskDetail {
+    return structuredClone(this.visibleDetail(id));
+  }
+  private child(id: string): ChildTask {
+    const task = this.owned(id);
+    if (task.kind !== "child") throw new Error("Operation requires a child task: " + id);
+    return task;
+  }
+  private save(
+    task: Task,
+    records: TaskRecord[] = [stateOf(task)],
+    { required = false, initial = false }: { required?: boolean; initial?: boolean } = {},
+  ): void {
+    this.lifetime.signal.throwIfAborted();
+    // Unconfirmed native control keeps later observations unknown, including questions.
+    if (task.kind === "child" && task.pendingControl) task = { ...task, activity: "unknown" };
+    const publish = () => {
+      for (const record of records)
+        if (!this.host.record(structuredClone(record), initial) && (required || initial))
+          throw new Error(
+            "Shepard outcome could not be recorded: task is absent from the current branch: " + task.taskId,
+          );
+    };
+    // Acceptance needs its record. Owned observations/control must survive unavailable publication.
+    if (required || initial) publish();
+    const { children: _children, ...current }: Task & { children?: string[] } = task;
+    this.tasks.set(task.taskId, current);
+    for (const listener of this.listeners) listener();
+    if (!required && !initial) {
+      try {
+        publish();
+      } catch (error) {
+        const resource = this.live.get(task.taskId);
+        this.host.diagnostic(
+          "Shepard recording failed for task " +
+            task.taskId +
+            (resource?.paneId ? ", pane " + resource.paneId : "") +
+            (task.kind === "child" ? ", session " + task.sessionId : "") +
+            ": " +
+            errorText(error),
+        );
+      }
+    }
+  }
+  private update(id: string, change: (task: ChildTask) => ChildTask, record: boolean): void {
+    const task = change(this.child(id));
+    this.save(task, record ? [stateOf(task)] : []);
+  }
+  private announce(id: string, trigger: boolean): void {
+    try {
+      if (!this.lifetime.signal.aborted) {
+        const task = this.owned(id);
+        this.host.notify(
+          structuredClone({
+            taskId: id,
+            status: task.status,
+            question: task.questions.findLast((question) => question.state === "pending"),
+            progress: task.progress.at(-1),
+          }),
+          trigger,
+        );
+      }
+    } catch (error) {
+      this.host.diagnostic("Native Shepard notification failed: " + errorText(error));
+    }
+  }
+  summaries(): TaskSummary[] {
+    const history = this.host.history();
+    const references = new Set(
+      history.flatMap((value) =>
+        isReference(value) && value.parentSessionId === this.host.sessionId ? [value.taskId] : [],
+      ),
+    );
+    let recovered: Map<string, Task> | undefined;
+    return [...references].map((id) => {
+      const task = this.tasks.get(id) ?? (recovered ??= replay(history, this.host.sessionId)).get(id);
+      if (!task) throw new Error("Unknown owned Shepard task: " + id);
+      const state = task.status === "stopped" ? { status: task.status, cause: task.cause } : { status: task.status };
+      const base = { taskId: id, parentSessionId: task.parentSessionId, activity: task.activity, ...state };
+      return task.kind === "child"
+        ? {
+            ...base,
+            kind: "child",
+            connection: task.connection,
+            ...(task.parentTaskId ? { parentTaskId: task.parentTaskId } : {}),
+          }
+        : { ...base, kind: "workflow" };
+    });
+  }
+  async start(
+    agentName: string,
+    prompt: string,
+    parentTaskId?: string,
+    signal = this.lifetime.signal,
+  ): Promise<string> {
+    const [agent, limit] = await Promise.all([this.catalog.agent(agentName), this.catalog.limit()]);
+    signal.throwIfAborted();
+    this.lifetime.signal.throwIfAborted();
+    if (parentTaskId) this.requireVisible(parentTaskId);
+    if (parentTaskId && terminal(this.owned(parentTaskId))) throw new Error("Workflow has already settled");
+    this.limit = limit;
+    const taskId = randomUUID(),
+      sessionId = randomUUID();
+    const task: ChildTask = {
+      taskId,
+      kind: "child",
+      parentSessionId: this.host.sessionId,
+      ...(parentTaskId ? { parentTaskId } : {}),
+      status: "queued",
+      activity: "unknown",
+      connection: "unknown",
+      questions: [],
+      progress: [],
+      agent: agent.name,
+      model: agent.model,
+      cwd: this.host.cwd,
+      sessionId,
+    };
+    this.save(task, [stateOf(task)], { initial: true });
+    this.resource(taskId, { agent, prompt });
+    this.pump();
+    return taskId;
+  }
+  private eligible(task: ChildTask): boolean {
+    return (
+      !this.lifetime.signal.aborted &&
+      (!task.parentTaskId ||
+        (!terminal(this.owned(task.parentTaskId)) && !this.coordinators.get(task.parentTaskId)?.signal.aborted)) &&
+      this.host.visible(task.taskId)
+    );
+  }
+  pump(): void {
+    if (this.lifetime.signal.aborted) return;
+    let count = [...this.tasks.values()].filter(
+      (task) => task.kind === "child" && !terminal(task) && task.status !== "queued",
+    ).length;
+    for (const id of this.live.keys()) this.dispatch(id);
+    for (const [id, child] of this.live) {
+      if (this.limit === undefined || count >= this.limit) break;
+      const task = this.child(id);
+      if (task.status !== "queued" || child.controller.signal.aborted || !this.eligible(task)) continue;
+      this.save({ ...task, status: "starting" });
+      count++;
+      child.launching = this.launch(id, child);
+      void child.launching.then(() => this.dispatch(id)).catch((error) => this.fail(id, error));
+    }
+  }
+  private dispatch(id: string): void {
+    const child = this.live.get(id);
+    const task = this.child(id);
+    if (
+      !child ||
+      task.status !== "starting" ||
+      !child.initialized ||
+      !child.binding?.ready ||
+      child.dispatched ||
+      child.controller.signal.aborted ||
+      child.prompt === undefined ||
+      !this.eligible(task)
+    )
+      return;
+    // No await between eligibility and the one native assignment handoff.
+    const prompt = child.prompt;
+    child.prompt = undefined;
+    child.dispatched = true;
+    void this.connection(id)
+      .assign({ prompt })
+      .then(() => {
+        if (!this.lifetime.signal.aborted) {
+          const current = this.child(id);
+          if (!terminal(current)) this.save({ ...current, status: "running" });
+        }
+      })
+      .catch((error) => this.fail(id, error));
+  }
+  private fail(id: string, error: unknown): void {
+    if (this.lifetime.signal.aborted) return;
+    const task = this.owned(id);
+    if (!terminal(task)) this.finish({ ...task, status: "failed", error: errorText(error), activity: "unknown" });
+    else if (task.kind === "workflow") this.host.diagnostic("Shepard workflow control failed: " + errorText(error));
+  }
+  private finish(task: Task, required = false): void {
+    if (terminal(this.owned(task.taskId)))
+      throw new Error("Task already has an immutable terminal outcome: " + task.taskId);
+    this.save(task, [stateOf(task)], { required });
+    const child = this.live.get(task.taskId);
+    if (child && !child.dispatched) this.cancelInitialization(child);
+    this.announce(task.taskId, true);
+    this.pump();
+  }
+  private resource(id: string, launch: { agent: AgentDefinition; prompt: string }): void {
+    const task = this.child(id);
+    this.live.set(id, {
+      identity: {
+        taskId: id,
+        parentSessionId: task.parentSessionId,
+        sessionId: task.sessionId,
+        agentName: launch.agent.name,
+        model: launch.agent.model,
+      },
+      controller: new AbortController(),
+      initialized: false,
+      dispatched: false,
+      prompt: launch.prompt,
+      launch: { agent: launch.agent, directory: this.host.instructionDirectory },
+    });
+  }
+  private cancelInitialization(child: ChildResource): void {
+    child.controller.abort();
+    child.prompt = undefined;
+    if (!child.launching) child.launch = undefined;
+  }
+  private retireBinding(child: ChildResource): void {
+    const binding = child.binding;
+    child.binding = undefined;
+    if (!binding) return;
+    const task: ChildTask = { ...this.child(child.identity.taskId), connection: "disconnected", activity: "unknown" };
+    // Retirement still changes transient facts; a retired parent cannot publish or cancel persisted questions.
+    if (this.lifetime.signal.aborted) this.tasks.set(task.taskId, task);
+    else {
+      this.save(task, []);
+      this.cancelQuestions(task.taskId, binding.channel.rpc);
+    }
+    binding.channel.dispose();
+  }
+  private accept(id: string, child: ChildResource, socket: Socket): void {
+    if (child.disposal || child.releasing) {
+      socket.destroy();
+      return;
+    }
+    // Unidentified traffic may replace another candidate, never the validated binding.
+    child.candidate?.dispose();
+    const methods: ParentMethods = {
+      hello: (input) => {
+        if (child.candidate !== channel || child.disposal) throw new Error("Shepard launch identity is not bound");
+        if (
+          input.taskId !== id ||
+          input.parentSessionId !== child.identity.parentSessionId ||
+          input.sessionId !== child.identity.sessionId
+        )
+          throw new Error("Shepard launch identity mismatch");
+        this.retireBinding(child);
+        child.binding = { channel, ready: false };
+        child.candidate = undefined;
+        this.update(id, (current) => ({ ...current, connection: "connected", activity: "unknown" }), false);
+        return { bound: true };
+      },
+      initializing: () => {
+        child.binding = { channel, ready: false };
+        this.update(id, (task) => ({ ...task, activity: "unknown" }), false);
+        return {};
+      },
+      ready: (input) => {
+        const task = this.child(id);
+        if (input.model !== child.identity.model || input.cwd !== task.cwd)
+          throw new Error("Native execution identity differs from configured launch");
+        child.binding = { channel, ready: true };
+        this.update(
+          id,
+          (current) => ({
+            ...current,
+            sessionFile: input.sessionFile,
+            connection: "connected",
+            activity: "unknown",
+          }),
+          task.sessionFile !== input.sessionFile,
+        );
+        this.pump();
+        return { ready: true };
+      },
+      startupError: ({ error }) => {
+        const cause = new Error(error);
+        child.binding = { channel, ready: false };
+        const task = this.child(id);
+        if (!terminal(task)) this.fail(id, cause);
+        else this.save({ ...task, activity: "unknown", diagnostic: "Shepard initialization failed: " + error });
+        return {};
+      },
+      activity: ({ activity }) => {
+        this.update(id, (task) => ({ ...task, activity }), false);
+        return {};
+      },
+      progress: ({ message }) => {
+        const task = this.child(id),
+          postTask = terminal(task);
+        const progress = { taskId: id, message, postTask };
+        this.save({ ...task, progress: [...task.progress, progress] }, [
+          { kind: "progress", taskId: id, parentSessionId: task.parentSessionId, progress },
+        ]);
+        this.announce(id, false);
+        return { taskId: id, postTask };
+      },
+      ask: ({ questionId, question: text }) => {
+        const task = this.child(id),
+          postTask = terminal(task);
+        if (task.pendingControl) throw new Error("Question cancelled during pending native control");
+        if (task.questions.some((q) => q.questionId === questionId)) throw new Error("Duplicate question ID");
+        const question = {
+          taskId: id,
+          questionId,
+          question: text,
+          postTask,
+          state: "pending" as const,
+        };
+        this.save(
+          {
+            ...task,
+            questions: [...task.questions, question],
+            activity: "waiting_for_parent",
+          },
+          [{ kind: "question", taskId: id, parentSessionId: task.parentSessionId, question }],
+        );
+        this.announce(id, true);
+        return { taskId: id, questionId, postTask };
+      },
+      cancelQuestion: ({ questionId }) => {
+        const task = this.child(id);
+        const pending = task.questions.find((q) => q.questionId === questionId && q.state === "pending");
+        if (pending) {
+          const question: Question = { ...pending, state: "cancelled" };
+          this.save({ ...task, questions: task.questions.map((q) => (q.questionId === questionId ? question : q)) }, [
+            { kind: "question", taskId: id, parentSessionId: task.parentSessionId, question },
+          ]);
+        }
+        return {};
+      },
+      complete: ({ response }) => {
+        const task = this.child(id);
+        this.finish({ ...task, status: "completed", response }, true);
+        return { taskId: id, status: "completed" };
+      },
+      interrupted: () => {
+        this.cancelQuestions(id);
+        const task = this.child(id);
+        const { pendingControl, diagnostic: _diagnostic, ...clean } = task;
+        const observed = {
+          ...clean,
+          activity: "idle" as const,
+        };
+        if (!terminal(task))
+          this.finish({
+            ...observed,
+            status: "stopped",
+            cause: pendingControl ?? "interrupt",
+          });
+        else if (pendingControl) this.save(observed);
+        return {};
+      },
+      failure: ({ error }) => {
+        const task = this.child(id);
+        if (!terminal(task))
+          this.finish({
+            ...task,
+            status: "failed",
+            error,
+            activity: "unknown",
+          });
+        else this.save({ ...task, activity: "unknown" }, []);
+        return {};
+      },
+    };
+    const channel = socketRpc<ChildMethods>(socket, methods, (name) => {
+      if (name !== "hello" && (child.binding?.channel !== channel || child.disposal))
+        throw new Error("Shepard launch identity is not bound");
+    });
+    child.candidate = channel;
+    void channel.closed.then(() => {
+      if (child.candidate === channel) child.candidate = undefined;
+      if (child.binding?.channel !== channel) return;
+      this.disconnected(child);
+    });
+  }
+  private disconnected(child: ChildResource, error?: Error): void {
+    if (this.lifetime.signal.aborted) return;
+    this.retireBinding(child);
+    if (!child.initialized)
+      child.controller.abort(error ?? new Error("Child endpoint disconnected during initialization"));
+    this.update(
+      child.identity.taskId,
+      (task) => ({
+        ...task,
+        connection: "disconnected",
+        activity: "unknown",
+        ...(error ? { diagnostic: "Shepard endpoint server error: " + errorText(error) } : {}),
+      }),
+      error !== undefined,
+    );
+  }
+  private async openNative(id: string, child: ChildResource, endpoint: string): Promise<void> {
+    const launch = child.launch;
+    child.launch = undefined;
+    if (!launch) return;
+    await this.panes.open(
+      {
+        binding: { ...child.identity, endpoint },
+        agent: launch.agent,
+        directory: launch.directory,
+        cwd: this.child(id).cwd,
+      },
+      (paneId) => {
+        // Claim before recording: a missing reference or failed append cannot orphan the pane.
+        child.paneId = paneId;
+        if (this.lifetime.signal.aborted) {
+          this.host.diagnostic(
+            "Shepard retired task " +
+              id +
+              " retains pane " +
+              paneId +
+              ", session " +
+              child.identity.sessionId +
+              "; closure and process termination are unconfirmed",
+          );
+          this.lifetime.signal.throwIfAborted();
+        }
+        if (!this.host.visible(id))
+          this.host.diagnostic(
+            "Shepard hidden task " +
+              id +
+              " retains pane " +
+              paneId +
+              ", session " +
+              child.identity.sessionId +
+              "; no facts appended to the selected branch",
+          );
+        this.update(
+          id,
+          (task) => ({
+            ...task,
+            paneId,
+            paneOpen: true,
+            ...(terminal(task)
+              ? {
+                  diagnostic:
+                    "Owned pane acquired after assignment settled; closure and process termination are unconfirmed",
+                }
+              : {}),
+          }),
+          true,
+        );
+        child.controller.signal.throwIfAborted();
+      },
+    );
+  }
+  private async launch(id: string, child: ChildResource): Promise<void> {
+    const signal = child.controller.signal;
+    try {
+      signal.throwIfAborted();
+      child.listener = await listen(
+        (socket) => this.accept(id, child, socket),
+        (error) => {
+          child.candidate?.dispose();
+          child.candidate = undefined;
+          this.disconnected(child, error);
+          void child.launching
+            ?.catch(() => {})
+            .then(() => this.release(child))
+            .catch(() => {});
+        },
+      );
+      signal.throwIfAborted();
+      await this.openNative(id, child, child.listener.path);
+      // Native startup commands retain their own bounds; this wait covers readiness only.
+      const deadline = AbortSignal.timeout(30_000);
+      const readiness = AbortSignal.any([signal, deadline]);
+      try {
+        await this.observe(() => (child.binding?.ready ? true : undefined), readiness, {
+          cancelled: "Shepard wait cancelled",
+        });
+      } catch (error) {
+        // observe discards abort reasons; any() retains the winner so only readiness expiry gets this diagnostic.
+        if (readiness.aborted && readiness.reason === deadline.reason)
+          throw new Error("Child initialization timed out; inspect known pane/session and permission integration", {
+            cause: deadline.reason,
+          });
+        signal.throwIfAborted();
+        throw error;
+      }
+      signal.throwIfAborted();
+      child.initialized = true;
+    } catch (error) {
+      const cancelled =
+        (signal.aborted && error === signal.reason) ||
+        (this.lifetime.signal.aborted && error === this.lifetime.signal.reason);
+      if (!cancelled && (this.lifetime.signal.aborted || terminal(this.owned(id))))
+        this.host.diagnostic(
+          "Shepard native startup failed for task " +
+            id +
+            (child.paneId ? ", pane " + child.paneId : "") +
+            ", session " +
+            child.identity.sessionId +
+            ": " +
+            errorText(error),
+        );
+      throw error;
+    } finally {
+      child.launch = undefined;
+      if (child.paneId === undefined) await this.release(child).catch(() => {});
+    }
+  }
+  private async release(child: ChildResource): Promise<void> {
+    if (child.binding) this.disconnected(child);
+    child.candidate?.dispose();
+    child.candidate = undefined;
+    const listener = child.listener;
+    if (!listener) return;
+    child.releasing ??= listener.dispose().catch((error) => {
+      this.host.diagnostic("Shepard endpoint cleanup failed: " + errorText(error));
+      throw error;
+    });
+    await child.releasing;
+    if (child.listener === listener) child.listener = undefined;
+  }
+  private disposeChild(child: ChildResource): Promise<void> {
+    return (child.disposal ??= (async () => {
+      this.cancelInitialization(child);
+      this.retireBinding(child);
+      child.candidate?.dispose();
+      await child.launching?.catch(() => {});
+      await this.release(child);
+      this.live.delete(child.identity.taskId);
+    })());
+  }
+  /** Native binding access is also an intentional adapter-test seam, not publication authorization. */
+  connection(id: string) {
+    const child = this.live.get(id);
+    if (!child?.binding || child.disposal)
+      throw new Error("No usable child connection; live state is uncertain: " + id);
+    return child.binding.channel.rpc;
+  }
+  async send(id: string, message: string): Promise<unknown> {
+    this.requireVisible(id);
+    await this.connection(id).guidance({ message });
+    this.requireVisible(id);
+    return { taskId: id, submitted: true };
+  }
+  async reply(id: string, questionId: string, message: string): Promise<unknown> {
+    this.requireVisible(id);
+    const task = this.child(id);
+    if (!task.questions.some((q) => q.questionId === questionId && q.state === "pending"))
+      throw new Error("Stale or unrelated question: " + questionId);
+    await this.connection(id).reply({ questionId, message });
+    const current = this.child(id);
+    const pending = current.questions.find((q) => q.questionId === questionId && q.state === "pending");
+    if (!pending) throw new Error("Question was cancelled before reply confirmation");
+    const question: Question = { ...pending, state: "replied", reply: message };
+    this.save({ ...current, questions: current.questions.map((q) => (q.questionId === questionId ? question : q)) }, [
+      { kind: "question", taskId: id, parentSessionId: current.parentSessionId, question },
+    ]);
+    this.requireVisible(id);
+    return { taskId: id, questionId, replied: true };
+  }
+  private cancelQuestions(id: string, peer = this.live.get(id)?.binding?.channel.rpc): void {
+    const task = this.child(id);
+    const cancelled: Question[] = [];
+    const questions = task.questions.map((question) => {
+      if (question.state !== "pending") return question;
+      const changed: Question = { ...question, state: "cancelled" };
+      cancelled.push(changed);
+      return changed;
+    });
+    if (!cancelled.length) return;
+    this.save(
+      { ...task, questions },
+      cancelled.map((question) => ({
+        kind: "question",
+        taskId: id,
+        parentSessionId: task.parentSessionId,
+        question,
+      })),
+    );
+    for (const question of cancelled) {
+      try {
+        void peer?.cancelQuestion({ questionId: question.questionId }).catch(() => {});
+      } catch {
+        /* Owned cancellation is best effort, independently of visibility or native abort confirmation. */
+      }
+    }
+  }
+  async control(id: string, cause: "interrupt" | "stop" | "close"): Promise<TaskDetail> {
+    this.requireVisible(id);
+    await this.controlOwned(id, cause);
+    // Control ownership is not publication authority for the resulting detail.
+    return this.get(id);
+  }
+  private async stopWorkflow(
+    task: TaskDetail & { kind: "workflow" },
+    outcome: { status: "failed"; error: string } | { status: "stopped"; cause: "stop" },
+  ): Promise<void> {
+    this.coordinators.get(task.taskId)?.abort();
+    // Settle synchronously before child control, but a failed publication cannot skip those operations.
+    const settle = async () => {
+      if (!terminal(task)) this.finish({ ...task, ...outcome, activity: "unknown" });
+    };
+    // An immutable outcome does not end descendants or their current questions.
+    throwFailures(
+      await Promise.allSettled([settle(), ...task.children.map((child) => this.controlOwned(child, "stop"))]),
+    );
+  }
+  private async controlOwned(id: string, cause: "interrupt" | "stop" | "close"): Promise<void> {
+    this.lifetime.signal.throwIfAborted();
+    const selected = this.detail(id);
+    if (selected.kind === "workflow") {
+      if (cause !== "stop") throw new Error("Workflow supports stop, not " + cause);
+      await this.stopWorkflow(selected, { status: "stopped", cause: "stop" });
+      return;
+    }
+    const child = this.live.get(id);
+    const paneId = child?.paneId ?? selected.paneId;
+    if (cause === "close" && paneId === undefined && selected.status !== "queued" && selected.status !== "starting")
+      throw new Error("No owned pane is known for " + id);
+    this.cancelQuestions(id);
+    const task = this.child(id);
+    if (cause === "stop" && terminal(task)) return;
+    if (cause === "close") {
+      if (child) this.cancelInitialization(child);
+      const diagnostic =
+        paneId === undefined
+          ? "Assignment relinquished without a known pane; pane closure and process termination are unconfirmed"
+          : "Owned-pane close requested; process termination is not independently confirmed";
+      if (!terminal(task))
+        this.finish({
+          ...task,
+          status: "stopped",
+          cause: "close",
+          activity: "unknown",
+          ...(task.status === "queued" && paneId === undefined ? {} : { diagnostic }),
+        });
+      else this.save({ ...task, activity: "unknown", diagnostic });
+      const closing = async () => {
+        if (paneId === undefined) return;
+        let operation = this.closing.get(paneId);
+        if (!operation) {
+          operation = this.panes.close(paneId).finally(() => this.closing.delete(paneId));
+          this.closing.set(paneId, operation);
+        }
+        await operation;
+        if (!this.lifetime.signal.aborted)
+          this.update(
+            id,
+            (current) => ({
+              ...current,
+              paneId,
+              paneOpen: false,
+              diagnostic: "Owned pane closed; process termination is not independently confirmed",
+            }),
+            true,
+          );
+      };
+      // Join real operations without ordering best-effort cancellation delivery ahead of endpoint loss.
+      // A pane-less request joins acquisition/IPC teardown, never reserves a fictitious pane-close operation.
+      throwFailures(await Promise.allSettled([closing(), child ? this.disposeChild(child) : Promise.resolve()]));
+      return;
+    }
+    if (task.status === "queued" || (task.status === "starting" && child && !child.dispatched)) {
+      if (child) this.cancelInitialization(child);
+      this.finish({ ...task, status: "stopped", cause, activity: "unknown" });
+      return;
+    }
+    this.save({
+      ...task,
+      pendingControl: cause,
+      activity: "unknown",
+      diagnostic: "Native abort requested, not yet confirmed",
+    });
+    try {
+      await this.connection(id).abort({});
+      // The API return does not confirm cancellation.
+    } catch (error) {
+      if (!this.lifetime.signal.aborted) {
+        const current = this.child(id);
+        if (current.pendingControl)
+          this.save({ ...current, diagnostic: "Native abort unconfirmed: " + errorText(error), activity: "unknown" });
+      }
+    }
+  }
+  private observe<T>(
+    predicate: () => T | undefined,
+    signal: AbortSignal | undefined,
+    options: { cancelled: string; timeout?: { ms: number; value: T } },
+  ): Promise<T> {
+    const cancellation = AbortSignal.any(signal ? [signal, this.lifetime.signal] : [this.lifetime.signal]);
+    return new Promise((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const cleanup = () => {
+        clearTimeout(timer);
+        this.listeners.delete(check);
+        cancellation.removeEventListener("abort", abort);
+      };
+      const done = (value: T) => {
+        cleanup();
+        resolve(value);
+      };
+      const abort = () => {
+        cleanup();
+        reject(new Error(options.cancelled));
+      };
+      const check = () => {
+        try {
+          const value = predicate();
+          if (value !== undefined) done(value);
+        } catch (error) {
+          cleanup();
+          reject(error);
+        }
+      };
+      if (cancellation.aborted) {
+        abort();
+        return;
+      }
+      this.listeners.add(check);
+      cancellation.addEventListener("abort", abort, { once: true });
+      if (options.timeout) {
+        const { ms, value } = options.timeout;
+        timer = setTimeout(() => done(value), ms);
+      }
+      check();
+    });
+  }
+  async wait(
+    ids: string[],
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<{
+    reason: "terminal" | "question" | "timeout";
+    tasks: TaskDetail[];
+  }> {
+    const selected = () =>
+      ids.flatMap((id) => {
+        const task = this.visibleDetail(id);
+        return [task, ...task.children.map((child) => this.visibleDetail(child))];
+      });
+    const reason = await this.observe<"terminal" | "question" | "timeout">(
+      () => {
+        if (selected().some((task) => task.questions.some((q) => q.state === "pending"))) return "question";
+        if (ids.some((id) => terminal(this.owned(id)))) return "terminal";
+        return undefined;
+      },
+      signal,
+      {
+        cancelled: "Shepard wait cancelled; tasks remain running",
+        timeout: { ms: timeoutMs, value: "timeout" },
+      },
+    );
+    return { reason, tasks: structuredClone(selected()) };
+  }
+  private async outcome(id: string): Promise<RunOutcome> {
+    if (!terminal(this.owned(id)))
+      await this.observe(() => (terminal(this.owned(id)) ? true : undefined), undefined, {
+        cancelled: "Shepard coordinator disposed; inspect native history",
+      });
+    const task = this.child(id);
+    switch (task.status) {
+      case "completed":
+        return { taskId: id, status: task.status, response: task.response };
+      case "failed":
+        return { taskId: id, status: task.status, error: task.error };
+      case "stopped":
+        return { taskId: id, status: task.status, cause: task.cause };
+      default:
+        throw new Error("Child has no terminal outcome");
+    }
+  }
+  async workflow(name: string, args: Json): Promise<string> {
+    const definition = await this.catalog.workflow(name);
+    validate(definition.input, args, "workflow arguments");
+    this.lifetime.signal.throwIfAborted();
+    const taskId = randomUUID();
+    const task: WorkflowTask = {
+      taskId,
+      kind: "workflow",
+      name,
+      parentSessionId: this.host.sessionId,
+      status: "running",
+      activity: "working",
+      questions: [],
+      progress: [],
+    };
+    this.save(task, [stateOf(task)], { initial: true });
+    const controller = new AbortController();
+    this.coordinators.set(taskId, controller);
+    void this.executeWorkflow(taskId, definition, args, controller).catch((error) => this.fail(taskId, error));
+    return taskId;
+  }
+  private async executeWorkflow(
+    id: string,
+    definition: WorkflowDefinition,
+    args: Json,
+    controller: AbortController,
+  ): Promise<void> {
+    const keys = new Set<string>();
+    const admissions: Promise<string>[] = [];
+    const context = workflowContext(controller.signal, (key, input) => {
+      if (typeof key !== "string" || !key || keys.has(key))
+        throw new Error("Workflow step keys must be nonempty and unique: " + key);
+      keys.add(key);
+      if (
+        !input ||
+        typeof input.agent !== "string" ||
+        typeof input.prompt !== "string" ||
+        Object.keys(input).some((k) => k !== "agent" && k !== "prompt")
+      )
+        throw new Error("ctx.run accepts only agent and prompt");
+      const admission = this.start(input.agent, input.prompt, id, controller.signal);
+      admissions.push(admission);
+      const promise = admission.then((child) => this.outcome(child));
+      void promise.catch(() => {});
+      return promise;
+    });
+    controller.signal.addEventListener("abort", context.detach, { once: true });
+    try {
+      const result = await waitFor(Promise.resolve(definition.execute(context.value, args)), controller.signal);
+      controller.signal.throwIfAborted();
+      jsonValue(result);
+      validate(definition.output, result, "workflow result");
+      let observed: number;
+      do {
+        observed = admissions.length;
+        // Admission rejection belongs to workflow code; every actual child still needs its outcome.
+        await Promise.allSettled(admissions);
+        await Promise.all(this.detail(id).children.map((child) => this.outcome(child)));
+      } while (admissions.length !== observed);
+      // Getters invoked during final capture may not admit more steps after the drain.
+      context.detach();
+      controller.signal.throwIfAborted();
+      // Validate the actual captured value after outstanding steps have settled.
+      jsonValue(result);
+      const accepted = structuredClone(result);
+      jsonValue(accepted);
+      validate(definition.output, accepted, "workflow result");
+      const task = this.detail(id);
+      if (task.kind !== "workflow") throw new Error("Invalid workflow identity");
+      if (!terminal(task))
+        this.finish(
+          {
+            ...task,
+            status: "completed",
+            result: accepted,
+            activity: "idle",
+          },
+          true,
+        );
+    } catch (error) {
+      const task = this.detail(id);
+      if (task.kind !== "workflow") throw new Error("Invalid workflow identity");
+      if (!terminal(task)) await this.stopWorkflow(task, { status: "failed", error: errorText(error) });
+    } finally {
+      context.detach();
+      controller.signal.removeEventListener("abort", context.detach);
+      this.coordinators.delete(id);
+    }
+  }
+  dispose(): Promise<void> {
+    return (this.disposal ??= (async () => {
+      this.lifetime.abort();
+      for (const coordinator of this.coordinators.values()) coordinator.abort();
+      const results = await Promise.allSettled([
+        ...[...this.live.values()].map((child) => this.disposeChild(child)),
+        ...this.closing.values(),
+      ]);
+      throwFailures(results);
+    })());
+  }
+}

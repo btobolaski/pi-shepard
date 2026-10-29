@@ -1,0 +1,1215 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { pathToFileURL } from "node:url";
+
+import type { TObject } from "typebox";
+import { Ajv } from "ajv";
+import { getAgentDir, SessionManager } from "@earendil-works/pi-coding-agent";
+
+import shepard from "../src/index.ts";
+import { Runtime, HISTORY_TYPE } from "../src/runtime.ts";
+import { Herdr } from "../src/herdr.ts";
+import { childExtension } from "../src/child.ts";
+import { connect, type Binding, type ChildMethods } from "../src/bridge.ts";
+import { Catalog } from "../src/catalog.ts";
+import { isReference, parseRecord, type TaskDetail } from "../src/types.ts";
+import { deferred, fakePi, fakePermissions, until, tempDir, binding, agent } from "./harness.ts";
+
+// Capture before all test mocks: nested mock cleanup can leave an earlier fixture wrapper installed.
+const openNative = Herdr.prototype.open;
+
+function branchIds(manager: SessionManager): string[] {
+  return manager.getBranch().map((entry) => entry.id);
+}
+function holdCall(t: test.TestContext) {
+  const { gate, release } = deferred(t);
+  const wait = t.mock.fn(() => gate);
+  return { wait, entered: () => wait.mock.callCount() > 0, release };
+}
+async function invokeWorkflow(f: Awaited<ReturnType<typeof running>>, name: string, source: string) {
+  const directory = join(f.home, ".pi/agent/shepard/workflows", name);
+  await mkdir(directory, { recursive: true });
+  const file = join(directory, "workflow.mjs");
+  await writeFile(file, source);
+  const invoked = (await f.tool("shepard_workflow", { name, args: {} })).details as { taskId: string };
+  return { invoked, module: await import(pathToFileURL(file).href) };
+}
+
+function boundFactory(t: test.TestContext, encoded: string) {
+  const previous = process.env.SHEPARD_BINDING,
+    fake = fakePi(binding);
+  process.env.SHEPARD_BINDING = encoded;
+  t.after(() => {
+    if (previous === undefined) delete process.env.SHEPARD_BINDING;
+    else process.env.SHEPARD_BINDING = previous;
+  });
+  t.after(() => fake.emit("session_shutdown", { reason: "quit" }).then(() => {}));
+  return fake;
+}
+async function parent(
+  t: test.TestContext,
+  manager = SessionManager.inMemory(process.cwd()),
+  configure?: (fake: ReturnType<typeof fakePi>) => void,
+) {
+  const fake = fakePi(binding);
+  Object.assign(fake.ctx, {
+    sessionManager: manager,
+    modelRegistry: {
+      find: () => ({ provider: "p", id: "m" }),
+      hasConfiguredAuth: () => true,
+    },
+  });
+  fake.pi.appendEntry = (type, data) => {
+    manager.appendCustomEntry(type, data);
+  };
+  configure?.(fake);
+  shepard(fake.pi);
+  await fake.emit("session_start");
+  t.after(() => fake.emit("session_shutdown", { reason: "quit" }).then(() => {}));
+  return { ...fake, manager };
+}
+async function historical(t: test.TestContext) {
+  const manager = SessionManager.inMemory(process.cwd());
+  const task: TaskDetail = {
+    taskId: "kept",
+    kind: "child",
+    parentSessionId: manager.getSessionId(),
+    status: "completed",
+    response: "response".repeat(20000),
+    activity: "idle",
+    connection: "connected",
+    agent: "test",
+    model: "p/m",
+    cwd: process.cwd(),
+    sessionId: "native-child",
+    sessionFile: "/native/child.jsonl",
+    paneId: "pane",
+    paneOpen: true,
+    questions: [],
+    progress: [],
+    children: [],
+  };
+  const kept = manager.appendCustomEntry(HISTORY_TYPE, task);
+  manager.appendCustomEntry(HISTORY_TYPE, { ...task, taskId: "abandoned" });
+  manager.branch(kept);
+  manager.appendCompaction("compacted conversation", null, 1000);
+  return { ...(await parent(t, manager)), task };
+}
+async function running(t: test.TestContext, configure?: (fake: ReturnType<typeof fakePi>) => void) {
+  const home = await tempDir(t),
+    previousHome = process.env.HOME;
+  process.env.HOME = home;
+  t.after(() => {
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+  });
+  const directory = join(home, ".pi/agent/shepard/agents");
+  await mkdir(directory, { recursive: true });
+  await writeFile(join(directory, "test.json"), JSON.stringify({ ...agent, tools: [] }));
+  let child!: ReturnType<typeof fakePi>;
+  let launch!: Binding;
+  const children = new Map<string, ReturnType<typeof fakePi>>();
+  t.mock.method(Herdr.prototype, "open", async (input: Parameters<Herdr["open"]>[0], owned: (id: string) => void) => {
+    owned("owned-pane");
+    launch = input.binding;
+    child = fakePi(input.binding);
+    children.set(input.binding.taskId, child);
+    const permission = fakePermissions(input.binding);
+    childExtension(child.pi, input.binding, async () => permission.provider);
+    await child.emit("session_start");
+  });
+  const f = await parent(t, undefined, configure);
+  const anchor = f.manager.appendCustomEntry("anchor", {});
+  const started = await f.tool("shepard_start", {
+    agent: "test",
+    prompt: "assignment",
+  });
+  const id = (started.details as { taskId: string }).taskId;
+  await until(
+    async () => ((await f.tool("shepard_inspect", { taskId: id })).details as TaskDetail).status === "running",
+  );
+  t.after(async () => {
+    for (const child of children.values()) await child.emit("session_shutdown", { reason: "quit" });
+  });
+  return {
+    ...f,
+    home,
+    child,
+    id,
+    anchor,
+    launch,
+    children,
+  };
+}
+test("environment-bound factory exposes only child tools", (t) => {
+  const f = boundFactory(t, JSON.stringify(binding));
+  shepard(f.pi);
+  assert.deepEqual([...f.tools.keys()].sort(), ["shepard_ask", "shepard_complete", "shepard_progress"]);
+});
+for (const [name, encoded] of Object.entries({
+  empty: "",
+  missing: "{}",
+  nonstring: JSON.stringify({ ...binding, taskId: 7 }),
+  "empty-field": JSON.stringify({ ...binding, model: "" }),
+}))
+  test("environment-bound factory rejects " + name + " identity", (t) => {
+    const f = boundFactory(t, encoded);
+    assert.throws(() => shepard(f.pi), /Invalid SHEPARD_BINDING launch identity/);
+    assert.deepEqual([...f.tools.keys()], []);
+  });
+for (const fault of ["lookup", "auth"])
+  test("parent model validation rejects " + fault + " unavailability", async (t) => {
+    const f = await running(t);
+    if (fault === "lookup")
+      t.mock.method(f.ctx.modelRegistry, "find", (provider: string, id: string) => {
+        assert.equal(provider, "p");
+        assert.equal(id, "m");
+        return undefined;
+      });
+    else t.mock.method(f.ctx.modelRegistry, "hasConfiguredAuth", () => false);
+    await assert.rejects(f.tool("shepard_start", { agent: "test", prompt: "never" }), /Configured model unavailable/);
+    const catalog = (await f.tool("shepard_catalog", {})).details as {
+      agents: object[];
+      diagnostics: { error: string }[];
+    };
+    assert.deepEqual(catalog.agents, []);
+    assert.match(catalog.diagnostics[0].error, /Configured model unavailable/);
+    const list = (await f.tool("shepard_list", {})).details as {
+      tasks: { taskId: string }[];
+    };
+    assert.deepEqual(
+      list.tasks.map((t) => t.taskId),
+      [f.id],
+    );
+  });
+test("roles expose their exact tool contracts", async (t) => {
+  const f = await running(t);
+  const expected: Record<string, string[]> = {
+    shepard_catalog: [],
+    shepard_start: ["agent", "prompt"],
+    shepard_workflow: ["name", "args"],
+    shepard_list: [],
+    shepard_inspect: ["taskId"],
+    shepard_wait: ["taskIds", "timeoutMs"],
+    shepard_send: ["taskId", "message"],
+    shepard_reply: ["taskId", "questionId", "message"],
+    shepard_interrupt: ["taskId"],
+    shepard_stop: ["taskId"],
+    shepard_close: ["taskId"],
+  };
+  assert.deepEqual([...f.tools.keys()].sort(), Object.keys(expected).sort());
+  for (const [name, keys] of Object.entries(expected)) {
+    const schema = f.tools.get(name)!.parameters as TObject & {
+      additionalProperties?: boolean;
+    };
+    assert.deepEqual(Object.keys(schema.properties ?? {}).sort(), keys.sort());
+    assert.equal(schema.additionalProperties, false);
+  }
+  assert.deepEqual([...f.child.tools.keys()].sort(), ["shepard_ask", "shepard_complete", "shepard_progress"]);
+});
+test("registered wait schema accepts boundaries and rejects invalid timeouts", async (t) => {
+  const f = await parent(t),
+    accepts = new Ajv().compile(f.tools.get("shepard_wait")!.parameters);
+  assert.equal(accepts({ taskIds: ["task"], timeoutMs: 1 }), true);
+  assert.equal(accepts({ taskIds: ["task"], timeoutMs: 2147483647 }), true);
+  assert.equal(accepts({ taskIds: ["task"], timeoutMs: 0 }), false);
+  assert.equal(accepts({ taskIds: ["task"], timeoutMs: 1.5 }), false);
+  assert.equal(accepts({ taskIds: ["task"], timeoutMs: 2147483648 }), false);
+  assert.equal(accepts({ taskIds: ["task"], timeoutMs: Number.MAX_SAFE_INTEGER }), false);
+  assert.equal(accepts({ taskIds: [], timeoutMs: 1 }), false);
+});
+test("cold initialization failure withdraws state and preserves its original cause", async (t) => {
+  const f = await historical(t);
+  await f.emit("session_shutdown", { reason: "reload" });
+  const failure = new Error("injected history failure");
+  const patched = t.mock.method(f.manager, "getBranch", () => {
+    throw failure;
+  });
+  await assert.rejects(f.emit("session_start"), (error) => error === failure);
+  patched.mock.restore();
+  await assert.rejects(
+    f.tool("shepard_list", {}),
+    (error) => error instanceof Error && error.cause === failure && /injected history failure/.test(error.message),
+  );
+  await f.emit("session_start");
+  assert.equal(((await f.tool("shepard_list", {})).details as { tasks: unknown[] }).tasks.length, 1);
+});
+test("cancelled navigation leaves the live owner and binding intact", async (t) => {
+  const f = await running(t);
+  const disposal = t.mock.method(Runtime.prototype, "dispose");
+  const before = f.manager.getLeafId();
+  await f.emit("session_before_tree", {});
+  // No post-tree event: another native handler cancelled navigation.
+  assert.equal(f.manager.getLeafId(), before);
+  assert.equal(disposal.mock.callCount(), 0);
+  await f.child.tool("shepard_progress", { message: "still connected" });
+  const task = (await f.tool("shepard_inspect", { taskId: f.id })).details as TaskDetail;
+  assert.ok(task.kind === "child" && task.connection === "connected");
+  assert.equal(task.progress.at(-1)?.message, "still connected");
+});
+test("older retained references expose live outcomes and questions without history backfill", async (t) => {
+  const f = await running(t);
+  const older = f.manager
+    .getBranch()
+    .find(
+      (entry) =>
+        entry.type === "custom" && entry.customType === HISTORY_TYPE && (entry.data as TaskDetail).taskId === f.id,
+    )!.id;
+  await f.child.tool("shepard_complete", { response: "accepted live outcome" });
+  await f.child.tool("shepard_progress", { message: "omitted progress" });
+  const asking = f.child.tool("shepard_ask", {
+    question: "post-task question",
+  });
+  void asking.catch(() => {});
+  await until(
+    async () => ((await f.tool("shepard_inspect", { taskId: f.id })).details as TaskDetail).questions.length === 1,
+  );
+  const waited = (await f.tool("shepard_wait", { taskIds: [f.id], timeoutMs: 1000 })).details as {
+    tasks: TaskDetail[];
+  };
+  const questionId = waited.tasks[0].questions[0].questionId;
+  f.manager.branch(older);
+  const before = branchIds(f.manager);
+  await f.emit("session_tree");
+  const live = (await f.tool("shepard_inspect", { taskId: f.id })).details as TaskDetail;
+  assert.ok(live.kind === "child" && live.status === "completed" && live.connection === "connected");
+  assert.equal(live.response, "accepted live outcome");
+  assert.equal(live.questions[0].state, "pending");
+  assert.deepEqual(branchIds(f.manager), before);
+  await f.child.tool("shepard_progress", { message: "current branch progress" });
+  await f.tool("shepard_reply", {
+    taskId: f.id,
+    questionId,
+    message: "answer",
+  });
+  await asking;
+  await f.tool("shepard_send", {
+    taskId: f.id,
+    message: "same native session",
+  });
+  assert.equal(f.child.messages.at(-1), "same native session");
+  await f.emit("session_shutdown", { reason: "reload" });
+  await f.emit("session_start");
+  const recovered = (await f.tool("shepard_inspect", { taskId: f.id })).details as TaskDetail;
+  assert.equal(recovered.status, "queued");
+  assert.equal("response" in recovered, false);
+  assert.deepEqual(
+    recovered.progress.map((progress) => progress.message),
+    ["current branch progress"],
+  );
+  assert.ok(recovered.kind === "child" && recovered.connection === "disconnected");
+});
+test("native compaction retains only active-branch task references", async (t) => {
+  const f = await historical(t),
+    list = await f.tool("shepard_list", {});
+  assert.deepEqual(
+    (list.details as { tasks: { taskId: string }[] }).tasks.map((t) => t.taskId),
+    ["kept"],
+  );
+  assert.equal(((await f.tool("shepard_inspect", { taskId: "kept" })).details as TaskDetail).status, "completed");
+  await assert.rejects(f.tool("shepard_inspect", { taskId: "abandoned" }), /Unknown owned/);
+});
+test("truncated output points to native history and retains full details", async (t) => {
+  const f = await historical(t),
+    result = await f.tool("shepard_inspect", { taskId: "kept" }),
+    text = result.content[0].type === "text" ? result.content[0].text : "";
+  assert.match(text, /Complete task records: \(no native session file\) \(customType shepard\.task\.v1\)/);
+  assert.match(text, /"taskId"\s*:\s*"kept"/);
+  assert.match(text, /"status"\s*:\s*"completed"/);
+  assert.equal((result.details as { response: string }).response, f.task.response);
+});
+test("truncated waits retain task-history references and full details", async (t) => {
+  const f = await historical(t),
+    result = await f.tool("shepard_wait", { taskIds: ["kept"], timeoutMs: 1 }),
+    text = result.content[0].type === "text" ? result.content[0].text : "";
+  assert.match(text, /Complete task records:.*shepard\.task\.v1/);
+  assert.match(text, /shepard_list \/ shepard_inspect/);
+  assert.equal((result.structuredContent as { tasks: { response: string }[] }).tasks[0].response, f.task.response);
+});
+test("truncated catalog output keeps a generic route and full structured content", async (t) => {
+  const f = await running(t),
+    description = "x".repeat(60000);
+  await writeFile(join(f.home, ".pi/agent/shepard/agents/test.json"), JSON.stringify({ ...agent, description }));
+  const result = await f.tool("shepard_catalog", {}),
+    text = result.content[0].type === "text" ? result.content[0].text : "";
+  assert.match(text, /^Shepard result\n/);
+  assert.match(text, /Full value: native tool-result details \/ structuredContent/);
+  assert.ok(!text.includes(HISTORY_TYPE));
+  assert.equal((result.structuredContent as { agents: { description: string }[] }).agents[0].description, description);
+});
+test("before-agent context includes a hidden native task reminder", async (t) => {
+  const f = await historical(t),
+    reminders = await f.emit("before_agent_start");
+  assert.ok(
+    reminders.some((result) => {
+      const message = (result as { message?: { content: string; display: boolean } }).message;
+      return message?.display === false && message.content.includes("kept");
+    }),
+  );
+});
+test("progress uses next-turn notification without waking an idle parent", async (t) => {
+  const f = await running(t);
+  await f.child.tool("shepard_progress", { message: "progress" });
+  assert.deepEqual(f.notifications.at(-1)!.options, {
+    triggerTurn: false,
+    deliverAs: "nextTurn",
+  });
+});
+test("oversized progress preserves notification routing outside the payload", async (t) => {
+  const f = await running(t),
+    message = "x".repeat(60000);
+  await f.child.tool("shepard_progress", { message });
+  const notice = f.notifications.at(-1)!.message as {
+    content: string;
+    details: { progress: { message: string } };
+  };
+  assert.ok(notice.content.includes(f.id));
+  assert.match(notice.content, /running/);
+  assert.match(notice.content, /shepard_inspect/);
+  assert.ok(notice.content.includes(HISTORY_TYPE));
+  assert.ok(Buffer.byteLength(notice.content) < 8192);
+  assert.equal(notice.details.progress.message, message);
+});
+test("oversized questions preserve exact reply routing", async (t) => {
+  const f = await running(t),
+    question = "x".repeat(60000),
+    asking = f.child.tool("shepard_ask", { question });
+  void asking.catch(() => {});
+  const waiting = await f.tool("shepard_wait", {
+    taskIds: [f.id],
+    timeoutMs: 1000,
+  });
+  const questionId = (waiting.details as { tasks: TaskDetail[] }).tasks[0].questions[0].questionId;
+  const notice = f.notifications.at(-1)!.message as {
+    content: string;
+    details: { question: { question: string } };
+  };
+  assert.ok(notice.content.includes(f.id));
+  assert.ok(notice.content.includes(questionId));
+  assert.match(notice.content, /shepard_inspect/);
+  assert.ok(Buffer.byteLength(notice.content) < 8192);
+  assert.equal(notice.details.question.question, question);
+  await f.tool("shepard_reply", { taskId: f.id, questionId, message: "reply" });
+  await asking;
+});
+test("large compaction reminders and lists retain task routes and an inspection reference", async (t) => {
+  const f = await historical(t);
+  for (let i = 0; i < 400; i++)
+    f.manager.appendCustomEntry(HISTORY_TYPE, {
+      ...f.task,
+      taskId: "retained-" + i,
+      response: "small",
+    });
+  await f.emit("session_tree");
+  const reminders = await f.emit("before_agent_start");
+  const reminder = reminders.find(
+    (r) => (r as { message?: { customType: string } }).message?.customType === "shepard.reminder",
+  ) as { message: { content: string } };
+  assert.match(reminder.message.content, /kept/);
+  assert.match(reminder.message.content, /shepard_list.*shepard_inspect/);
+  assert.ok(reminder.message.content.includes(HISTORY_TYPE));
+  assert.ok(Buffer.byteLength(reminder.message.content) < 8192);
+  const listed = await f.tool("shepard_list", {}),
+    text = listed.content[0].type === "text" ? listed.content[0].text : "";
+  assert.match(text, /Payload truncated/);
+  assert.match(text, /Complete task records:.*shepard\.task\.v1/);
+  assert.match(text, /shepard_list \/ shepard_inspect/);
+  const tasks = (listed.structuredContent as { tasks: { taskId: string }[] }).tasks;
+  assert.equal(tasks.length, 401);
+  assert.equal(tasks.at(-1)!.taskId, "retained-399");
+});
+test("pending questions use native follow-up delivery", async (t) => {
+  const f = await running(t),
+    asking = f.child.tool("shepard_ask", { question: "Question?" });
+  const waiting = await f.tool("shepard_wait", {
+    taskIds: [f.id],
+    timeoutMs: 1000,
+  });
+  const question = (waiting.details as { tasks: TaskDetail[] }).tasks[0].questions.at(-1)!;
+  assert.deepEqual(f.notifications.at(-1)!.options, {
+    triggerTurn: true,
+    deliverAs: "followUp",
+  });
+  await f.tool("shepard_reply", {
+    taskId: f.id,
+    questionId: question.questionId,
+    message: "reply",
+  });
+  await asking;
+});
+test("mixed tool batches keep explicit completion immutable for a busy parent", async (t) => {
+  const f = await running(t);
+  await f.emit("agent_start");
+  assert.equal(f.ctx.isIdle(), false);
+  await Promise.all([
+    f.child.tool("shepard_complete", { response: "immutable" }),
+    f.child.tool("shepard_progress", { message: "mixed batch" }),
+  ]);
+  const notice = f.notifications.find(
+    (n) => (n.message as { details?: { status: string } }).details?.status === "completed",
+  );
+  assert.ok(notice);
+  assert.deepEqual(notice.options, {
+    triggerTurn: true,
+    deliverAs: "followUp",
+  });
+  const inspected = await f.tool("shepard_inspect", { taskId: f.id });
+  assert.equal((inspected.details as { response: string }).response, "immutable");
+  assert.ok(f.manager.getBranch().some((entry) => entry.type === "custom" && entry.customType === HISTORY_TYPE));
+});
+
+test("navigation retains late pane acquisition without appending hidden facts", async (t) => {
+  const held = holdCall(t);
+  const f = await running(t),
+    anchor = f.manager.getLeafId();
+  assert.ok(anchor);
+  const closed = t.mock.method(Herdr.prototype, "close", async () => {});
+  t.mock.method(Herdr.prototype, "open", async (_input: Parameters<Herdr["open"]>[0], owned: (id: string) => void) => {
+    await held.wait();
+    owned("late-other-branch-pane");
+  });
+  const started = await f.tool("shepard_start", {
+    agent: "test",
+    prompt: "old branch",
+  });
+  const id = (started.details as { taskId: string }).taskId;
+  await until(held.entered);
+  f.manager.branch(anchor);
+  f.manager.appendCustomEntry("selected-branch", {});
+  const before = branchIds(f.manager);
+  await f.emit("session_tree");
+  assert.equal(
+    ((await f.tool("shepard_list", {})).details as { tasks: TaskDetail[] }).tasks.some((task) => task.taskId === id),
+    false,
+  );
+  held.release();
+  await until(() => f.diagnostics.some((message) => message.includes("late-other-branch-pane")));
+  assert.deepEqual(branchIds(f.manager), before);
+  const tasks = ((await f.tool("shepard_list", {})).details as { tasks: TaskDetail[] }).tasks;
+  assert.ok(!tasks.some((task) => task.taskId === id));
+  assert.ok(
+    f.diagnostics.some(
+      (message) => message.includes(id) && message.includes("late-other-branch-pane") && message.includes("session"),
+    ),
+  );
+  assert.equal(closed.mock.callCount(), 0);
+});
+test("actual shutdown joins a pending native close without publishing into an absent branch", async (t) => {
+  const held = holdCall(t);
+  const f = await running(t);
+  t.mock.method(Herdr.prototype, "close", async () => {
+    await held.wait();
+  });
+  const closing = f.tool("shepard_close", { taskId: f.id });
+  void closing.catch(() => {});
+  await until(held.entered);
+  f.manager.branch(f.anchor);
+  f.manager.appendCustomEntry("selected-branch", {});
+  const before = branchIds(f.manager);
+  await f.emit("session_tree");
+  const shutdown = f.emit("session_shutdown", { reason: "reload" });
+  assert.equal(await Promise.race([shutdown.then(() => "settled"), delay(10).then(() => "pending")]), "pending");
+  held.release();
+  await assert.rejects(closing, /absent from the current branch/);
+  await shutdown;
+  assert.deepEqual(branchIds(f.manager), before);
+});
+
+test("parent retirement preserves pending-question history for cold replay without publishing", async (t) => {
+  const f = await running(t),
+    asking = f.child.tool("shepard_ask", { question: "Consumer retiring" });
+  void asking.catch(() => {});
+  await f.tool("shepard_wait", { taskIds: [f.id], timeoutMs: 1000 });
+  const before = branchIds(f.manager);
+  await f.emit("session_shutdown", { reason: "reload" });
+  await assert.rejects(asking, /cancelled|disconnected/);
+  assert.deepEqual(branchIds(f.manager), before);
+  await assert.rejects(f.tool("shepard_inspect", { taskId: f.id }), /has not initialized/);
+  await f.emit("session_start");
+  const task = (await f.tool("shepard_inspect", { taskId: f.id })).details as TaskDetail;
+  assert.equal(task.questions.at(-1)?.state, "cancelled");
+  assert.equal(branchIds(f.manager).length, before.length + 1);
+  assert.equal(f.children.size, 1);
+});
+
+test("dependent tools retain the current initialization cause until a new attempt supersedes it", async (t) => {
+  const f = await parent(t),
+    anchor = f.manager.appendCustomEntry("valid-anchor", {});
+  let previous: Error | undefined;
+  for (const taskId of ["first-orphan", "second-orphan"]) {
+    f.manager.branch(anchor);
+    f.manager.appendCustomEntry(HISTORY_TYPE, {
+      taskId,
+      parentSessionId: f.manager.getSessionId(),
+      kind: "progress",
+      progress: { taskId, message: "missing task reference", postTask: false },
+    });
+    await f.emit("session_shutdown", { reason: "reload" });
+    const attempt = f.emit("session_start");
+    void attempt.catch(() => {});
+    await assert.rejects(f.tool("shepard_list", {}), (error) => {
+      assert.ok(error instanceof Error);
+      assert.match(error.message, /has not initialized/);
+      if (previous) assert.ok(!error.message.includes(previous.message));
+      return true;
+    });
+    let failure!: Error;
+    await assert.rejects(attempt, (error) => {
+      assert.ok(error instanceof Error);
+      assert.equal(error.message, "Native Shepard event has no task reference: " + taskId);
+      failure = error;
+      return true;
+    });
+    await assert.rejects(f.tool("shepard_list", {}), (error) => {
+      assert.ok(error instanceof Error);
+      assert.match(error.message, /has not initialized/);
+      assert.ok(error.message.includes(failure.message));
+      assert.equal(error.cause, failure);
+      return true;
+    });
+    previous = failure;
+  }
+  f.manager.branch(anchor);
+  await f.emit("session_shutdown", { reason: "reload" });
+  await f.emit("session_start");
+  assert.deepEqual((await f.tool("shepard_list", {})).details, { tasks: [] });
+});
+test("actual leaf authorization holds during an earlier post-tree handler's await gap", async (t) => {
+  const held = holdCall(t);
+  const f = await running(t, (fake) => fake.pi.on("session_tree", held.wait));
+  const waiting = f.tool("shepard_wait", {
+    taskIds: [f.id],
+    timeoutMs: 1000,
+  });
+  void waiting.catch(() => {});
+  const retained = f.manager.getLeafId();
+  assert.ok(retained);
+  f.manager.branch(f.anchor);
+  f.manager.appendCustomEntry("other-branch", {});
+  const before = branchIds(f.manager);
+  const notices = f.notifications.length;
+  const navigation = f.emit("session_tree");
+  await until(held.entered);
+  const asking = f.child.tool("shepard_ask", { question: "hidden question" });
+  void asking.catch(() => {});
+  await f.child.tool("shepard_progress", { message: "hidden progress" });
+  await assert.rejects(waiting, /absent from the current branch/);
+  await assert.rejects(f.tool("shepard_wait", { taskIds: [f.id], timeoutMs: 1 }), /absent from the current branch/);
+  await assert.rejects(
+    f.child.tool("shepard_complete", { response: "must not be accepted" }),
+    /absent from the current branch/,
+  );
+  await assert.rejects(
+    f.tool("shepard_send", { taskId: f.id, message: "hidden guidance" }),
+    /absent from the current branch/,
+  );
+  assert.deepEqual(branchIds(f.manager), before);
+  assert.equal(f.notifications.length, notices);
+  assert.deepEqual(await f.emit("before_agent_start"), [undefined]);
+  held.release();
+  await navigation;
+  f.manager.branch(retained);
+  await f.emit("session_tree");
+  const live = (await f.tool("shepard_inspect", { taskId: f.id })).details as TaskDetail;
+  assert.equal(live.status, "running");
+  assert.equal(live.questions[0].state, "pending");
+  await f.tool("shepard_reply", {
+    taskId: f.id,
+    questionId: live.questions[0].questionId,
+    message: "visible again",
+  });
+  await asking;
+});
+test("hidden owned work keeps admission and hidden queued work cannot dispatch", async (t) => {
+  const f = await running(t);
+  await writeFile(join(f.home, ".pi/agent/shepard/settings.json"), JSON.stringify({ maxConcurrentChildren: 1 }));
+  const queued = (await f.tool("shepard_start", { agent: "test", prompt: "old queued" })).details as { taskId: string };
+  const oldBranch = f.manager.getLeafId();
+  assert.ok(oldBranch);
+  f.manager.branch(f.anchor);
+  const other = (await f.tool("shepard_start", { agent: "test", prompt: "other queued" })).details as {
+    taskId: string;
+  };
+  const otherBranch = f.manager.getLeafId();
+  assert.ok(otherBranch);
+  assert.equal(((await f.tool("shepard_inspect", other)).details as TaskDetail).status, "queued");
+  assert.equal(f.children.size, 1);
+  f.manager.branch(oldBranch);
+  await f.emit("session_tree");
+  await f.child.tool("shepard_complete", { response: "release owned slot" });
+  await until(() => f.children.has(queued.taskId));
+  const second = f.children.get(queued.taskId)!;
+  await until(async () => ((await f.tool("shepard_inspect", queued)).details as TaskDetail).status === "running");
+  await second.tool("shepard_complete", { response: "release again" });
+  assert.equal(f.children.has(other.taskId), false);
+  f.manager.branch(otherBranch);
+  await f.emit("session_tree");
+  await until(() => f.children.get(other.taskId)?.messages.length === 1);
+  assert.deepEqual(f.children.get(other.taskId)!.messages, ["other queued"]);
+});
+for (const operation of ["reply", "interrupt"] as const)
+  test(operation + " continuation retains live knowledge but cannot publish across navigation", async (t) => {
+    const f = await running(t);
+    const held = holdCall(t);
+    const methods: ChildMethods = {
+      assign: () => ({}),
+      guidance: () => ({}),
+      cancelQuestion: () => ({}),
+      reply: operation === "reply" ? held.wait : () => ({}),
+      abort: operation === "interrupt" ? held.wait : () => ({}),
+    };
+    const peer = await connect(f.launch, methods, new AbortController().signal);
+    t.after(() => peer.dispose());
+    await peer.rpc.ask({ questionId: "exact", question: "deferred" });
+    const retained = f.manager.getLeafId();
+    assert.ok(retained);
+    const pending = f.tool(operation === "reply" ? "shepard_reply" : "shepard_interrupt", {
+      taskId: f.id,
+      ...(operation === "reply" ? { questionId: "exact", message: "answer" } : {}),
+    });
+    void pending.catch(() => {});
+    await until(held.entered);
+    f.manager.branch(f.anchor);
+    f.manager.appendCustomEntry("other-branch", {});
+    const before = branchIds(f.manager);
+    held.release();
+    await assert.rejects(pending, /absent from the current branch/);
+    assert.deepEqual(branchIds(f.manager), before);
+    f.manager.branch(retained);
+    await f.emit("session_tree");
+    const task = (await f.tool("shepard_inspect", { taskId: f.id })).details as TaskDetail;
+    assert.equal(task.questions[0].state, operation === "reply" ? "replied" : "cancelled");
+    if (operation === "interrupt")
+      assert.ok(task.kind === "child" && task.pendingControl === "interrupt" && task.activity === "unknown");
+  });
+for (const scenario of ["hidden active", "ready stop", "ready failure"] as const)
+  test("workflow control owns " + scenario + " descendants without late assignment", async (t) => {
+    const held = holdCall(t);
+    const f = await running(t);
+    const open = Herdr.prototype.open;
+    t.mock.method(Herdr.prototype, "open", async function (this: Herdr, ...args: Parameters<Herdr["open"]>) {
+      await open.apply(this, args);
+      await held.wait();
+    });
+    const { invoked, module } = await invokeWorkflow(
+      f,
+      "control",
+      'export const description="control";export const inputSchema={};export const outputSchema={};export let finish;export default ctx=>{void ctx.run("child",{agent:"test",prompt:"only if eligible"});return new Promise(resolve=>finish=resolve);};',
+    );
+    t.after(() => module.finish?.({}));
+    await until(held.entered);
+    const parentReference = f.manager
+      .getBranch()
+      .findLast(
+        (entry) =>
+          entry.type === "custom" &&
+          entry.customType === HISTORY_TYPE &&
+          isReference(entry.data) &&
+          entry.data.taskId === invoked.taskId,
+      );
+    assert.ok(parentReference);
+    const workflow = (await f.tool("shepard_inspect", invoked)).details as TaskDetail;
+    const childId = workflow.children[0],
+      native = f.children.get(childId)!;
+    const abort = t.mock.method(native.ctx, "abort", async () => {});
+    await until(
+      async () => "sessionFile" in ((await f.tool("shepard_inspect", { taskId: childId })).details as TaskDetail),
+    );
+    let asking: Promise<unknown> | undefined;
+    if (scenario === "hidden active") {
+      held.release();
+      await until(() => native.messages.length === 1);
+      asking = native.tool("shepard_ask", { question: "hidden owned question" });
+      void asking.catch(() => {});
+      await until(async () =>
+        ((await f.tool("shepard_inspect", { taskId: childId })).details as TaskDetail).questions.some(
+          (question) => question.state === "pending",
+        ),
+      );
+    }
+    const retained = f.manager.getLeafId();
+    assert.ok(retained);
+    f.manager.branch(parentReference.id);
+    const before = new Set(branchIds(f.manager)),
+      notices = f.notifications.length;
+    try {
+      held.release();
+      await native.tool("shepard_progress", { message: "hidden ready fence" });
+      if (scenario !== "hidden active") f.manager.branch(retained);
+      if (scenario !== "ready failure") await f.tool("shepard_stop", invoked);
+      module.finish(scenario === "ready failure" ? { bad: NaN } : {});
+      await until(async () => {
+        const task = (await f.tool("shepard_inspect", invoked)).details as TaskDetail;
+        return task.status === (scenario === "ready failure" ? "failed" : "stopped");
+      });
+      await native.tool("shepard_progress", { message: "after control fence" });
+      if (scenario === "hidden active") {
+        assert.equal(abort.mock.callCount(), 1);
+        await assert.rejects(asking!, /cancelled/);
+        for (const entry of f.manager.getBranch())
+          if (!before.has(entry.id) && entry.type === "custom" && entry.customType === HISTORY_TYPE)
+            assert.equal(parseRecord(entry.data).taskId, invoked.taskId);
+        for (const notice of f.notifications.slice(notices))
+          assert.equal((notice.message as { details: { taskId: string } }).details.taskId, invoked.taskId);
+        const visible = (await f.tool("shepard_inspect", invoked)).details as TaskDetail;
+        assert.deepEqual(visible.children, []);
+        const waited = (await f.tool("shepard_wait", { taskIds: [invoked.taskId], timeoutMs: 1 })).details as {
+          reason: string;
+          tasks: TaskDetail[];
+        };
+        assert.equal(waited.reason, "terminal");
+        assert.deepEqual(
+          waited.tasks.map((task) => task.taskId),
+          [invoked.taskId],
+        );
+        assert.deepEqual(waited.tasks[0].children, []);
+      } else {
+        assert.deepEqual(native.messages, []);
+        assert.equal(abort.mock.callCount(), 0);
+      }
+    } finally {
+      f.manager.branch(retained);
+    }
+    const child = (await f.tool("shepard_inspect", { taskId: childId })).details as TaskDetail;
+    if (scenario === "hidden active")
+      assert.ok(
+        child.kind === "child" &&
+          child.status === "running" &&
+          child.pendingControl === "stop" &&
+          child.activity === "unknown" &&
+          child.questions[0].state === "cancelled",
+      );
+    else assert.ok(child.status === "stopped" && child.cause === "stop");
+  });
+test("retained workflow references keep the controller and deferred step boundary", async (t) => {
+  const f = await running(t);
+  const { invoked, module } = await invokeWorkflow(
+    f,
+    "retained",
+    'export const description="retained";export const inputSchema={};export const outputSchema={};export let later,finish;export default ctx=>{later=()=>ctx.run("later",{agent:"test",prompt:"later"});return new Promise(resolve=>{finish=resolve});};',
+  );
+  const retained = f.manager.getLeafId();
+  assert.ok(retained);
+  // Older history retains the invocation; navigation must not create coordinator_lost.
+  f.manager.appendCustomEntry("later-history", {});
+  f.manager.branch(retained);
+  await f.emit("session_tree");
+  assert.equal(((await f.tool("shepard_inspect", invoked)).details as TaskDetail).status, "running");
+  const held = holdCall(t);
+  const load = Catalog.prototype.agent;
+  t.mock.method(Catalog.prototype, "agent", async function (this: Catalog, name: string) {
+    const definition = await load.call(this, name);
+    await held.wait();
+    return definition;
+  });
+  const step = module.later();
+  void step.catch(() => {});
+  await until(held.entered);
+  f.manager.branch(f.anchor);
+  const before = branchIds(f.manager);
+  held.release();
+  await assert.rejects(step, /absent from the current branch/);
+  assert.equal(f.children.size, 1);
+  assert.deepEqual(branchIds(f.manager), before);
+  f.manager.branch(retained);
+  await f.emit("session_tree");
+  module.finish({});
+  await until(async () => ((await f.tool("shepard_inspect", invoked)).details as TaskDetail).status === "completed");
+  const task = (await f.tool("shepard_inspect", invoked)).details as TaskDetail;
+  assert.equal(task.children.length, 0);
+  assert.ok(task.kind === "workflow" && task.status === "completed");
+  assert.deepEqual(task.result, {});
+});
+const replayChild = {
+  kind: "child",
+  taskId: "invalid",
+  parentSessionId: "parent",
+  status: "running",
+  agent: "test",
+  model: "p/m",
+  cwd: "/project",
+  sessionId: "native-child",
+};
+for (const [name, change] of Object.entries({
+  kind: { kind: "other" },
+  status: { status: "other" },
+  taskId: { taskId: "" },
+  parent: { parentSessionId: undefined },
+  session: { sessionId: undefined },
+  agent: { agent: undefined },
+  model: { model: undefined },
+  cwd: { cwd: undefined },
+  response: { status: "completed" },
+  failure: { status: "failed" },
+  cause: { status: "stopped", cause: "invented" },
+  pane: { paneId: "unpaired" },
+  diagnostic: { diagnostic: 42 },
+  questionIdentity: {
+    questions: [
+      {
+        taskId: "other",
+        questionId: "q",
+        question: "?",
+        postTask: false,
+        state: "pending",
+      },
+    ],
+  },
+  progressIdentity: {
+    progress: [{ taskId: "other", message: "foreign", postTask: false }],
+  },
+  question: {
+    questions: [
+      {
+        taskId: "invalid",
+        questionId: "q",
+        question: "?",
+        postTask: false,
+        state: "other",
+      },
+    ],
+  },
+}))
+  test("cold replay rejects malformed Shepard " + name + " records", async (t) => {
+    const manager = SessionManager.inMemory(process.cwd());
+    manager.appendCustomEntry(HISTORY_TYPE, {
+      ...replayChild,
+      parentSessionId: manager.getSessionId(),
+      ...change,
+    });
+    await assert.rejects(parent(t, manager), /Invalid Shepard replay record/);
+  });
+for (const record of [
+  { kind: "workflow", taskId: "w", status: "running" },
+  { kind: "workflow", taskId: "w", name: "test", status: "completed" },
+  {
+    kind: "progress",
+    taskId: "t",
+    progress: { taskId: "t", message: "bad boolean", postTask: "yes" },
+  },
+  {
+    kind: "question",
+    taskId: "t",
+    question: {
+      taskId: "other",
+      questionId: "q",
+      question: "?",
+      state: "pending",
+      postTask: false,
+    },
+  },
+])
+  test("cold replay rejects incompatible " + JSON.stringify(record), async (t) => {
+    const manager = SessionManager.inMemory(process.cwd());
+    manager.appendCustomEntry(HISTORY_TYPE, {
+      ...record,
+      parentSessionId: manager.getSessionId(),
+    });
+    await assert.rejects(parent(t, manager), /Invalid Shepard replay record/);
+  });
+test("cold workflow replay rejects non-JSON results with the labeled cause", async (t) => {
+  const manager = SessionManager.inMemory(process.cwd());
+  manager.appendCustomEntry(HISTORY_TYPE, {
+    kind: "workflow",
+    taskId: "workflow",
+    parentSessionId: manager.getSessionId(),
+    name: "case",
+    status: "completed",
+    result: { bad: NaN },
+  });
+  await assert.rejects(
+    parent(t, manager),
+    (error) =>
+      error instanceof Error &&
+      error.message === "Invalid Shepard replay record: result is not JSON-compatible" &&
+      error.cause instanceof Error &&
+      error.cause.message === "result is not JSON-compatible",
+  );
+});
+for (const shape of ["foreign", "array"] as const)
+  test(shape + " current-branch payload cannot authorize a live outcome append", async (t) => {
+    const f = await running(t);
+    const retained = f.manager.getLeafId();
+    assert.ok(retained);
+    f.manager.branch(f.anchor);
+    const reference = {
+      ...replayChild,
+      taskId: f.id,
+      parentSessionId: shape === "foreign" ? "not-this-parent" : f.manager.getSessionId(),
+    };
+    f.manager.appendCustomEntry(HISTORY_TYPE, shape === "array" ? Object.assign([], reference) : reference);
+    const before = branchIds(f.manager);
+    await assert.rejects(
+      f.child.tool("shepard_complete", { response: "not accepted" }),
+      /absent from the current branch/,
+    );
+    assert.deepEqual(branchIds(f.manager), before);
+    f.manager.branch(retained);
+    assert.equal(((await f.tool("shepard_inspect", { taskId: f.id })).details as TaskDetail).status, "running");
+  });
+test("cold replay ignores unrelated native and extension data", async (t) => {
+  const manager = SessionManager.inMemory(process.cwd());
+  manager.appendCustomEntry("other-extension", {
+    kind: 42,
+    status: "not Shepard",
+    taskId: false,
+  });
+  manager.appendMessage({
+    role: "user",
+    content: "ordinary native message",
+    timestamp: Date.now(),
+  });
+  const f = await parent(t, manager);
+  assert.deepEqual((await f.tool("shepard_list", {})).details, { tasks: [] });
+});
+for (const file of [undefined, "/native/sessions/workspace/parent-session.jsonl"])
+  test("instruction directory follows the current native parent reference " + file, async (t) => {
+    const f = await running(t);
+    t.mock.method(f.manager, "getSessionFile", () => file);
+    const directories: string[] = [];
+    const open = Herdr.prototype.open;
+    t.mock.method(
+      Herdr.prototype,
+      "open",
+      async function (this: Herdr, input: Parameters<Herdr["open"]>[0], owned: (id: string) => void) {
+        directories.push(input.directory);
+        await open.call(this, input, owned);
+      },
+    );
+    await f.tool("shepard_start", {
+      agent: "test",
+      prompt: "separate user message",
+    });
+    await until(() => directories.length === 1);
+    assert.deepEqual(directories, [
+      file ? "/native/sessions/workspace/parent-session" : join(getAgentDir(), "sessions", f.manager.getSessionId()),
+    ]);
+  });
+test("catalog ignores invalid launch settings while launches refresh them", async (t) => {
+  const f = await running(t);
+  const settings = join(f.home, ".pi/agent/shepard/settings.json");
+  await writeFile(settings, '{"maxConcurrentChildren":0}');
+  const listing = (await f.tool("shepard_catalog", {})).details as {
+    agents: { name: string }[];
+  };
+  assert.deepEqual(
+    listing.agents.map((agent) => agent.name),
+    ["test"],
+  );
+  await assert.rejects(f.tool("shepard_start", { agent: "test", prompt: "invalid" }), /maxConcurrentChildren/);
+  await writeFile(settings, '{"maxConcurrentChildren":1}');
+  const accepted = (await f.tool("shepard_start", { agent: "test", prompt: "refreshed" })).details as {
+    taskId: string;
+  };
+  assert.equal(((await f.tool("shepard_inspect", accepted)).details as TaskDetail).status, "queued");
+});
+test("initialized pre-dispatch work remains owned but waits for its reference to become visible", async (t) => {
+  const f = await running(t);
+  const held = holdCall(t);
+  const open = Herdr.prototype.open;
+  t.mock.method(Herdr.prototype, "open", async function (this: Herdr, ...args: Parameters<Herdr["open"]>) {
+    await open.apply(this, args);
+    await held.wait();
+  });
+  const started = (
+    await f.tool("shepard_start", {
+      agent: "test",
+      prompt: "deferred assignment",
+    })
+  ).details as { taskId: string };
+  await until(held.entered);
+  const reference = f.manager.getLeafId();
+  assert.ok(reference);
+  const native = f.children.get(started.taskId)!;
+  f.manager.branch(f.anchor);
+  const before = branchIds(f.manager);
+  held.release();
+  await delay(10);
+  assert.deepEqual(native.messages, []);
+  assert.deepEqual(branchIds(f.manager), before);
+  f.manager.branch(reference);
+  await f.emit("session_tree");
+  await until(() => native.messages.length === 1);
+  assert.deepEqual(native.messages, ["deferred assignment"]);
+});
+test("historical references do not manufacture execution and recovered close owns only its native operation", async (t) => {
+  const held = holdCall(t);
+  const manager = SessionManager.inMemory(process.cwd());
+  const anchor = manager.appendCustomEntry("anchor", {});
+  const parentSessionId = manager.getSessionId();
+  const workflowReference = manager.appendCustomEntry(HISTORY_TYPE, {
+    kind: "workflow",
+    taskId: "historical-workflow",
+    parentSessionId,
+    name: "missing-code",
+    status: "running",
+  });
+  manager.appendCustomEntry(HISTORY_TYPE, {
+    ...replayChild,
+    parentSessionId,
+    taskId: "historical-child",
+    parentTaskId: "historical-workflow",
+    paneId: "historical-pane",
+    paneOpen: true,
+  });
+  manager.appendCustomEntry(HISTORY_TYPE, {
+    kind: "progress",
+    taskId: "historical-child",
+    parentSessionId,
+    progress: {
+      taskId: "historical-child",
+      message: "recorded once",
+      postTask: false,
+    },
+  });
+  for (const outcome of [{ state: "replied", reply: "recorded answer" }, { state: "cancelled" }])
+    manager.appendCustomEntry(HISTORY_TYPE, {
+      kind: "question",
+      taskId: "historical-child",
+      parentSessionId,
+      question: {
+        taskId: "historical-child",
+        questionId: outcome.state,
+        question: "recorded question",
+        postTask: false,
+        ...outcome,
+      },
+    });
+  const historical = manager.getLeafId();
+  assert.ok(historical);
+  manager.branch(anchor);
+  const f = await parent(t, manager);
+  const launch = t.mock.method(Herdr.prototype, "open", async () => {
+    throw new Error("must not relaunch");
+  });
+  manager.branch(historical);
+  await f.emit("session_tree");
+  const workflow = (await f.tool("shepard_inspect", { taskId: "historical-workflow" })).details as TaskDetail;
+  assert.equal(workflow.status, "running");
+  assert.deepEqual(workflow.children, ["historical-child"]);
+  t.mock.method(Herdr.prototype, "close", async (pane: string) => {
+    assert.equal(pane, "historical-pane");
+    await held.wait();
+  });
+  const beforeClose = branchIds(manager);
+  const closing = f.tool("shepard_close", { taskId: "historical-child" });
+  await until(held.entered);
+  // Only the stopped state is new; replay must not duplicate either settled question.
+  assert.equal(branchIds(manager).length, beforeClose.length + 1);
+  const child = (await f.tool("shepard_inspect", { taskId: "historical-child" })).details as TaskDetail;
+  assert.deepEqual(
+    child.questions.map((question) => question.state),
+    ["replied", "cancelled"],
+  );
+  assert.equal(
+    manager
+      .getBranch()
+      .filter(
+        (entry) =>
+          entry.type === "custom" &&
+          entry.customType === HISTORY_TYPE &&
+          (entry.data as { kind: string }).kind === "progress",
+      ).length,
+    1,
+  );
+  const closingLeaf = manager.getLeafId();
+  assert.ok(closingLeaf);
+  manager.branch(workflowReference);
+  try {
+    const waited = (
+      await f.tool("shepard_wait", {
+        taskIds: ["historical-workflow"],
+        timeoutMs: 1,
+      })
+    ).details as { reason: string; tasks: TaskDetail[] };
+    assert.equal(waited.reason, "timeout");
+    assert.deepEqual(
+      waited.tasks.map((task) => task.taskId),
+      ["historical-workflow"],
+    );
+    assert.deepEqual(waited.tasks[0].children, []);
+    assert.deepEqual(
+      ((await f.tool("shepard_inspect", { taskId: "historical-workflow" })).details as TaskDetail).children,
+      [],
+    );
+    await assert.rejects(f.tool("shepard_inspect", { taskId: "historical-child" }), /absent from the current branch/);
+    await assert.rejects(f.tool("shepard_stop", { taskId: "historical-child" }), /absent from the current branch/);
+  } finally {
+    manager.branch(closingLeaf);
+  }
+  const shutdown = f.emit("session_shutdown", { reason: "reload" });
+  assert.equal(await Promise.race([shutdown.then(() => "settled"), delay(10).then(() => "pending")]), "pending");
+  held.release();
+  await Promise.all([closing, shutdown]);
+  assert.equal(launch.mock.callCount(), 0);
+});
+test("a hidden workflow result cannot be accepted without required outcome recording", async (t) => {
+  const f = await running(t);
+  const { invoked, module } = await invokeWorkflow(
+    f,
+    "hidden-result",
+    'export const description="hidden";export const inputSchema={};export const outputSchema={};export let finish;export default ()=>new Promise(resolve=>{finish=resolve});',
+  );
+  const retained = f.manager.getLeafId();
+  assert.ok(retained);
+  f.manager.branch(f.anchor);
+  const before = branchIds(f.manager);
+  module.finish({ valid: "but not recordable here" });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(branchIds(f.manager), before);
+  f.manager.branch(retained);
+  const task = (await f.tool("shepard_inspect", invoked)).details as TaskDetail;
+  assert.ok(task.status === "failed" && /absent/.test(task.error));
+  assert.equal("result" in task, false);
+});
+for (const reason of ["reload", "quit"])
+  test("real parent " + reason + " joins late acquisition and retains diagnostics without recording", async (t) => {
+    const f = await running(t);
+    const held = holdCall(t);
+    const commands: string[][] = [];
+    const herdr = new Herdr(
+      async (args) => {
+        commands.push(args);
+        await held.wait();
+        return { result: { pane: { pane_id: "late-shutdown-pane" } } };
+      },
+      { env: "1", pane: "parent-pane" },
+    );
+    t.mock.method(Herdr.prototype, "open", openNative.bind(herdr));
+    const close = t.mock.method(Herdr.prototype, "close", async () => {});
+    const started = (
+      await f.tool("shepard_start", {
+        agent: "test",
+        prompt: "never dispatched",
+      })
+    ).details as { taskId: string };
+    await until(held.entered);
+    const before = branchIds(f.manager);
+    const shutdown = f.emit("session_shutdown", { reason });
+    assert.equal(await Promise.race([shutdown.then(() => "settled"), delay(10).then(() => "pending")]), "pending");
+    held.release();
+    await shutdown;
+    assert.deepEqual(
+      commands.map((args) => args.slice(0, 2)),
+      [["pane", "split"]],
+    );
+    assert.equal(f.children.size, 1);
+    assert.ok([...f.children.values()].every((child) => !child.messages.includes("never dispatched")));
+    assert.deepEqual(branchIds(f.manager), before);
+    assert.ok(
+      f.diagnostics.some(
+        (message) =>
+          message.includes(started.taskId) && message.includes("late-shutdown-pane") && message.includes("session"),
+      ),
+    );
+    assert.equal(close.mock.callCount(), 0);
+    if (reason === "reload") {
+      await f.emit("session_start");
+      assert.equal(f.children.size, 1);
+      const task = (await f.tool("shepard_inspect", started)).details as TaskDetail;
+      assert.ok(task.kind === "child" && task.status === "starting" && task.connection === "disconnected");
+    }
+  });

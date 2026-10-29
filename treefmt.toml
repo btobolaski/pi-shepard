@@ -3,6 +3,17 @@ command = "prettier"
 options = ["--prose-wrap", "always", "--print-width", "120", "--write"]
 includes = ["*.md"]
 
+[formatter.typescript]
+command = "prettier"
+options = ["--print-width", "120", "--write"]
+includes = ["*.ts"]
+
+[formatter.prettier]
+command = "prettier"
+options = ["--write"]
+includes = ["*.mjs", "*.json", "*.yaml"]
+excludes = ["pnpm-lock.yaml"]
+
 [formatter.nix]
 command = "alejandra"
 includes = ["*.nix"]

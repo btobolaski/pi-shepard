@@ -20,6 +20,11 @@ a kebab-case catalog key matching the filename stem; description and instruction
 - **THEN** its catalog name is `reviewer` and its description is available to callers
 - **AND** the definition supplies the instructions, model, and tool selection used for launches
 
+#### Scenario: Discover a symlink-installed agent
+
+- **WHEN** an installed agent file is a symbolic link to a valid definition accepted by named lookup
+- **THEN** catalog enumeration includes that agent using the same definition validation
+
 ### Requirement: Installed execution settings
 
 The system SHALL read `~/.pi/agent/shepard/settings.json`. Its `maxConcurrentChildren` setting SHALL be a positive
@@ -71,10 +76,16 @@ another agent or model. Tool-selection expressions SHALL use Pi's native parsing
 
 ### Requirement: Native Pi tool configuration
 
-The child SHALL use Pi's native tool-selection and exclusion semantics, including explicit tool lists and `-name`
-removals, plus the documented Shepard child protocol tools. An empty application-tool list SHALL select only those
-protocol tools. Shepard SHALL NOT add a tool-call authorization guard. Nested calls, unknown tools, and later tool
-activation SHALL behave as they do in Pi with the same native configuration.
+Pi SHALL own native tool selection/exclusion and normal reload behavior, including explicit lists and `-name` removals.
+Children SHALL use that configuration plus Shepard's child protocol tools; an empty application list SHALL select only
+protocol tools. Shepard SHALL NOT add a call guard or readiness-driven tool policy, including hiding/restoring
+selections or saving loadouts. Nested calls, unknown tools, and later activation SHALL retain Pi's semantics.
+
+#### Scenario: Initialization leaves native selection unchanged
+
+- **WHEN** a configured child is waiting for the required delegation acknowledgement
+- **THEN** Shepard leaves Pi's configured tool selection unchanged instead of clearing and later restoring it
+- **AND** assignment dispatch follows [Initialize before task dispatch](#requirement-initialize-before-task-dispatch)
 
 #### Scenario: Explicit application tool list
 
@@ -86,6 +97,12 @@ activation SHALL behave as they do in Pi with the same native configuration.
 - **WHEN** an agent's `tools` uses Pi's `-write` selection syntax
 - **THEN** the native selection removes `write` with the same semantics as an ordinary Pi session
 - **AND** Shepard adds no separate rejection path for calls to unavailable tools
+
+#### Scenario: Native-valid selection normalization
+
+- **WHEN** an installed tool selection contains whitespace, comma-separated tokens or empty tokens accepted by Pi
+- **THEN** adding Shepard's protocol tools preserves Pi's native interpretation of the application selection
+- **AND** Shepard does not reject otherwise native-valid operator input or substitute another selection validator
 
 ### Requirement: Configured execution identity
 
@@ -99,18 +116,66 @@ by a child.
 - **THEN** both children use the same configured instructions, model, and native tool selection
 - **AND** their execution identities can be inspected without reading full transcripts
 
+### Requirement: Retained file instruction snapshots
+
+Child launches SHALL store private file-based snapshots of configured instructions under Pi's sessions directory
+(default `~/.pi/agent/sessions/`), in a directory named from the parent session file without `.jsonl`, or its native
+session ID when no file exists. Once needed, snapshots SHALL remain until operator/session-artifact cleanup; IPC cleanup
+SHALL NOT delete them. Pre-launch cleanup SHALL be permitted when no child needs the input.
+
+#### Scenario: IPC teardown leaves launched instructions available
+
+- **WHEN** a launched child's parent connection ends or its parent shuts down or reloads
+- **THEN** the child's private instruction snapshot remains available for its native session, including reload
+- **AND** its location is under the parent-session-named directory within Pi's sessions directory
+- **AND** only operator or session-artifact cleanup removes it
+
+#### Scenario: Parent has no native session file
+
+- **WHEN** the parent has a native session ID but no session file
+- **THEN** its instruction snapshots use that existing session ID as the directory name under Pi's sessions directory
+- **AND** the same privacy and retention rules apply without inventing a parent session file
+
+#### Scenario: Launch input is unused
+
+- **WHEN** startup fails before any child needs its instruction snapshot
+- **THEN** pre-launch cleanup can remove the unused snapshot without creating an ongoing cleanup obligation
+
 ### Requirement: Initialize before task dispatch
 
-Shepard SHALL dispatch an assigned prompt only after the child session, native configuration, parent communication, and
-permission-system integration have initialized successfully. Initialization failure SHALL be reported to the parent
-without dispatching the assignment or falling back to another execution mode. This is launch sequencing, not a second
-tool-call gate.
+Required permission delegation SHALL be set before child extension factories run. Shepard SHALL dispatch only after
+child session, native configuration, bridge and permission integration initialize with a current exact-session
+delegation acknowledgement. Provider-reported readiness loss SHALL invalidate an earlier acknowledgement. Failure SHALL
+report diagnostics and known references without dispatch or fallback. This is launch sequencing, not tool hiding or a
+second tool-call gate.
 
 #### Scenario: Permission integration cannot initialize
 
 - **WHEN** a child pane opens but permission initialization fails
 - **THEN** Shepard does not submit the assigned prompt
 - **AND** the parent receives an initialization diagnostic and any known pane or session reference
+
+#### Scenario: Early readiness is invalidated before native startup completes
+
+- **WHEN** a child reports ready while native startup commands remain outstanding
+- **AND** that connection disconnects or is superseded by an unready validated binding before those commands finish
+- **THEN** the obsolete acknowledgement cannot establish successful initialization
+- **AND** initialization resolves using current valid readiness or reports failure within the existing readiness bounds,
+  rather than remaining indefinitely starting
+- **AND** no assignment is dispatched through an unready connection
+- **AND** native commands keep their own bounds and the readiness-only deadline remains after native startup, without a
+  whole-launch deadline or process-termination guarantee
+
+#### Scenario: Permission readiness changes on the same connection during startup
+
+- **WHEN** a child acknowledges readiness while native startup commands remain outstanding
+- **AND** its provider subsequently reports permission integration initializing or unavailable on the same validated,
+  still-open connection
+- **THEN** the earlier acknowledgement does not establish current initialization readiness
+- **AND** initialization awaits current valid readiness or reports an actual initialization failure or expiration of the
+  existing readiness bound, rather than prematurely attempting assignment using the obsolete acknowledgement
+- **AND** native startup keeps its command bounds, followed by the existing readiness-only deadline
+- **AND** Shepard consumes the provider-reported transition without owning the permission lifecycle
 
 ### Requirement: Explicit installation trust boundary
 

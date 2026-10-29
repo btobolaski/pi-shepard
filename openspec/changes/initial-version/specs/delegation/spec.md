@@ -21,9 +21,10 @@ native Pi TUI. Herdr's sidebar organization and workspace grouping SHALL remain 
 
 ### Requirement: One owning parent per child
 
-Each child task SHALL have exactly one owning parent Pi session. Workflow children SHALL additionally identify their
-workflow task. Parent tools SHALL address only tasks owned by their current parent session. Child routing identity SHALL
-come from the launch binding, not message text or a caller-supplied destination.
+Each child SHALL have one owning parent Pi session; workflow children SHALL identify their workflow task. Parent tools
+SHALL address only current-parent tasks. Routing SHALL use the launch binding, not text or caller-supplied destinations.
+Non-handshake child calls SHALL require the current validated binding. Bound children SHALL refuse identity-changing
+native session switches/forks with an explanation, preserving ordinary interaction and same-session reload.
 
 #### Scenario: Two separate parents
 
@@ -31,12 +32,39 @@ come from the launch binding, not message text or a caller-supplied destination.
 - **THEN** progress and questions from child A go to parent A, and those from child B go to parent B
 - **AND** neither child is shared between the two parents
 
+#### Scenario: Bound child refuses identity changes
+
+- **WHEN** an operator attempts a native session switch or fork that would change a bound child's launch identity
+- **THEN** the command is cancelled with an explanation before the identity changes
+- **AND** ordinary interaction and same-session reload remain available
+
+#### Scenario: A superseded channel calls the parent
+
+- **WHEN** a previously validated channel makes a non-handshake call after another binding has replaced it
+- **THEN** the call fails current-binding authorization
+- **AND** that authorization remains independent of readiness, terminal task status and selected-branch visibility
+
 ### Requirement: Permission-system integration boundary
 
-The child SHALL retain its interactive TUI while pi-permission-system owns permission initialization, service discovery,
-approval routing, human decisions, and permission-request lifetimes. Shepard SHALL supply its assigned launch identity,
-use the package's documented child integration, and consume its reported readiness and wait activity. Shepard SHALL NOT
-implement a second permission service or expose permission-verdict tools.
+The child SHALL retain its interactive TUI. pi-permission-system SHALL own permission initialization, service discovery,
+pre-readiness blocking before hooks, authorization, approval routing, human decisions, and request lifetimes. Shepard
+SHALL supply exact-session launch identity, use the documented integration, consume readiness/waits, and establish a
+fresh binding after reload. It SHALL NOT implement a second permission service, permission-verdict tools, or
+readiness-driven tool selection.
+
+#### Scenario: Reload preserves native selection ownership and fresh binding
+
+- **WHEN** the child session reloads
+- **THEN** Pi owns its normal tool reload behavior and Shepard does not restore a saved tool selection
+- **AND** Shepard establishes a fresh permission binding for the actual child session
+- **AND** assignment dispatch follows configured-execution's
+  [Initialize before task dispatch](../configured-execution/spec.md#requirement-initialize-before-task-dispatch)
+
+#### Scenario: Reload replaces a same-launch connection
+
+- **WHEN** a reloaded child presents a cooperatively validated replacement for the same launch
+- **THEN** the replacement can become usable without waiting for the previous socket's close callback
+- **AND** an unidentified candidate cannot evict the current binding
 
 #### Scenario: Child needs human approval
 
@@ -60,10 +88,11 @@ summary SHALL also contain `parentTaskId`. Stopped summaries SHALL contain `caus
 
 ### Requirement: Task detail records
 
-A `TaskDetail` SHALL extend `TaskSummary` with `children` (task IDs), `questions`, and `progress` arrays, empty when
-absent. Child fields `agent`, `model`, `cwd`, `sessionId`, `sessionFile`, `paneId`, and `paneOpen` SHALL be included
-when known. Completed children SHALL include text `response`; completed workflows SHALL include JSON `result`. Failures
-SHALL include `error`. An unconfirmed control SHALL expose `pendingControl` and its diagnostic.
+A `TaskDetail` SHALL extend `TaskSummary` with `children` (branch-visible workflow child IDs at read time), `questions`,
+and `progress` arrays, empty when absent. Child fields `agent`, `model`, `cwd`, `sessionId`, `sessionFile`, `paneId`,
+and `paneOpen` SHALL be included when known. Completed children SHALL include text `response`; completed workflows SHALL
+include JSON `result`. Failures SHALL include `error`. An unconfirmed control SHALL expose `pendingControl` and its
+diagnostic.
 
 #### Scenario: Inspect execution identity
 
@@ -71,12 +100,28 @@ SHALL include `error`. An unconfirmed control SHALL expose `pendingControl` and 
 - **THEN** its detail includes the configured agent name, actual model, working directory, and known native pane/session
   references alongside its status and activity
 
+#### Scenario: Public workflow children follow the selected branch
+
+- **WHEN** the selected branch retains a workflow reference but only some of its child references
+- **THEN** its public `children` arrays in inspect and wait contain only child references visible at read time
+- **AND** filtering leaves internal descendant ownership, admission, coordination and cancellation unchanged
+- **AND** it grants no direct inspection/control of absent children, changes no wait wakeup rules and promises no
+  reference usability after later navigation
+
 ### Requirement: Task statuses and terminal outcomes
 
-`status` SHALL be one of `queued`, `starting`, `running`, `completed`, `failed`, or `stopped`. Admission SHALL move a
-child from queued to starting; successful task dispatch SHALL move it to running. Startup or execution failure SHALL
-produce failed. Child completion SHALL require its explicit completion tool; workflow completion SHALL satisfy the
-workflows spec. The first terminal outcome SHALL remain unchanged by late messages or controls.
+`status` SHALL be `queued`, `starting`, `running`, `completed`, `failed`, or `stopped`. Admission SHALL move queued
+children to starting; prompt handoff to Pi SHALL move them to running, not prove acceptance/execution. Before a terminal
+outcome, observed startup/execution failures SHALL produce failed; expected cancellation follows control rules. Child
+completion SHALL require its completion tool; workflow completion SHALL follow its spec. The first terminal outcome
+SHALL remain unchanged.
+
+#### Scenario: Native preflight is not observable
+
+- **WHEN** an initialized child's assignment has been handed to Pi's API but native preflight exposes no execution
+  observation
+- **THEN** running status records submission only, not proof that execution began
+- **AND** activity remains unknown where native execution state cannot be determined
 
 #### Scenario: Completion arrives after cancellation
 
@@ -104,9 +149,24 @@ prove process exit, and lost communication does not establish a successful outco
 ### Requirement: Cancellation causes and confirmation
 
 Stopped tasks SHALL identify cause `interrupt`, `stop`, `close`, or `coordinator_lost`. Interrupt SHALL retain the pane;
-stop SHALL also cancel queued work and pending questions. An unconfirmed abort SHALL report its pending control and
-uncertain activity, not claim the child stopped. Explicit owned-pane close SHALL relinquish the assignment while warning
-if process termination is unconfirmed. Controls SHALL preserve native conversation history.
+stop SHALL cancel queued work. Unobserved abort SHALL retain `pendingControl` and `activity: unknown`; API return or
+idle alone SHALL NOT confirm it. Close SHALL relinquish admission, warning if closure/termination is unconfirmed.
+Controls SHALL preserve native history and follow the question-cancellation rules below.
+
+#### Scenario: Cancel questions while native abort is unconfirmed
+
+- **WHEN** an unfinished child has pending parent questions and the parent requests stop or interrupt without native
+  abort confirmation
+- **THEN** those parent-owned questions are cancelled without waiting for abort confirmation and stale replies fail
+- **AND** native cancellation remains pending with unknown activity until observed, rather than claiming the child
+  stopped or the cancellation message was delivered
+
+#### Scenario: Cancellation is unobserved during native preflight
+
+- **WHEN** native abort is requested while input remains in native preflight and no cancellation observation is
+  available
+- **THEN** the child retains `pendingControl` and unknown activity rather than reporting stopped
+- **AND** an abort API return or idle observation alone does not confirm cancellation
 
 #### Scenario: Interrupt without closing
 
@@ -137,11 +197,19 @@ questions, unavailable connections, and runtime errors SHALL produce failed tool
 `shepard_catalog()` SHALL return `{agents, workflows, diagnostics}`. Each agent entry SHALL contain `name` and
 `description`; each workflow entry SHALL additionally contain `inputSchema` and `outputSchema`. Definition diagnostics
 SHALL identify the affected installed definition and its error, without presenting an invalid definition as runnable.
+Listing SHALL include symlink-installed definitions accepted by named lookup and SHALL NOT read or validate execution
+concurrency settings.
 
 #### Scenario: Discover workflow arguments
 
 - **WHEN** the parent calls `shepard_catalog` with no arguments
 - **THEN** it receives installed agent descriptions, workflow contracts, and any definition diagnostics
+
+#### Scenario: Catalog does not depend on launch settings
+
+- **WHEN** definitions are listed while execution concurrency settings are invalid
+- **THEN** catalog results and definition diagnostics remain available without reading those settings
+- **AND** a subsequent launch still validates refreshed execution settings and reports their error
 
 ### Requirement: Direct start tool
 
@@ -178,12 +246,64 @@ provide a complete native history reference for further inspection.
 - **WHEN** the parent inspects a completed child task ID
 - **THEN** it receives the immutable text response, status, identity, and available session references
 
+### Requirement: Branch reference visibility
+
+Navigation SHALL select task references, not rewind execution. A retained reference SHALL expose the same live task,
+first accepted outcome, current questions, workflow controller, resources and admission state, even through older
+history. Cancelled navigation SHALL leave live state and connections intact. Historical references SHALL NOT create live
+execution; navigation alone SHALL NOT apply cold-recovery loss rules.
+
+#### Scenario: Retained task through older history
+
+- **WHEN** navigation selects older history that retains a live task's reference
+- **THEN** inspection and ongoing work use that same live task, including its current questions and first accepted
+  outcome
+- **AND** its connection, workflow controller, resources and admission state are not reconstructed from the older
+  snapshot
+
+#### Scenario: Navigation is cancelled
+
+- **WHEN** a native navigation attempt is cancelled
+- **THEN** existing connections and live task state remain unchanged without rollback or reconnection
+
+### Requirement: Publication on the selected branch
+
+Shepard SHALL authorize existing-task facts, notifications and pre-dispatch work against Pi's actual current branch at
+the append or native-handoff boundary, including before its post-tree handler runs. Absent tasks SHALL NOT publish or
+dispatch there. Already-started native operations SHALL remain owned. Operations or messages already handed to Pi SHALL
+NOT be promised recall, branch-pinned delivery or stronger persistence.
+
+#### Scenario: Absent-task report during a post-tree await gap
+
+- **WHEN** Pi has selected a branch lacking a task reference and another post-tree handler is still awaiting
+- **THEN** an absent task's report appends no task facts and submits no new parent notification before Shepard's own
+  post-tree handler runs
+- **AND** cached visibility or ownership does not authorize publication
+
+#### Scenario: Asynchronous work spans navigation
+
+- **WHEN** a reply, control or workflow continuation settles after navigation
+- **THEN** any new task-fact append or notification handoff checks the actual selected branch at that boundary
+- **AND** already-submitted native operations remain owned without promising recall or applying recovery to retained
+  tasks
+
 ### Requirement: Wait tool
 
-`shepard_wait({taskIds: string[], timeoutMs: integer})` SHALL accept a nonempty selection and positive timeout. It SHALL
-return `{reason, tasks: TaskDetail[]}`, where reason is `terminal`, `question`, or `timeout`. A selected task's terminal
-outcome or pending question, including a workflow child's question, SHALL release the wait. Timeout SHALL return current
-status without cancelling tasks. Parent-turn cancellation SHALL cancel only the wait itself.
+`shepard_wait({taskIds: string[], timeoutMs: integer})` SHALL require nonempty task IDs and timeout 1–2,147,483,647 ms
+inclusive. Larger values SHALL fail explicitly, never clamp. It SHALL return `{reason, tasks: TaskDetail[]}`, reason
+`terminal`, `question`, or `timeout`. A selected terminal outcome or pending question, including workflow-child
+questions, SHALL release the wait. Timeout SHALL return current status without cancelling tasks; parent-turn
+cancellation SHALL cancel only the wait.
+
+#### Scenario: Timeout boundaries
+
+- **WHEN** the parent supplies valid task IDs and timeoutMs is 1 or 2,147,483,647
+- **THEN** the timeout is accepted in milliseconds without clamping or overflow
+
+#### Scenario: Timeout exceeds the supported range
+
+- **WHEN** timeoutMs is 2,147,483,648 or larger
+- **THEN** the tool fails explicitly instead of silently clamping the timeout or starting an overflowing timer
 
 #### Scenario: Workflow child needs a reply
 
@@ -197,15 +317,16 @@ status without cancelling tasks. Parent-turn cancellation SHALL cancel only the 
 
 ### Requirement: Guidance tool
 
-`shepard_send({taskId: string, message: string})` SHALL submit guidance to a connected owned child using that same
-native Pi session's message handling. It SHALL return `{taskId, submitted: true}` after native submission, not promise
-durable delivery or restart the assignment. A completed child's session SHALL remain addressable without changing its
-result.
+`shepard_send({taskId: string, message: string})` SHALL hand guidance to the connected owned child's Pi API and return
+`{taskId, submitted: true}`. Native submission SHALL mean API handoff, not acknowledgement of acceptance, queuing, or
+execution. It SHALL NOT promise durable delivery or restart the assignment. A completed child's session SHALL remain
+addressable without changing its result.
 
 #### Scenario: Guidance during execution
 
 - **WHEN** the parent sends guidance to an active connected child
-- **THEN** the guidance enters that child's native message queue without creating another agent runtime
+- **THEN** the input is handed to that child's Pi API without creating another agent runtime
+- **AND** submitted true does not acknowledge native acceptance, queuing, or execution
 
 ### Requirement: Question reply tool
 
@@ -219,12 +340,32 @@ remain a separate pi-permission-system interface, not inputs to this tool.
 - **WHEN** the parent replies to a pending question ID for its child
 - **THEN** only that blocked question call receives the reply
 
+#### Scenario: Delayed reply or cancellation traffic
+
+- **WHEN** a question is already answered or cancelled and a delayed reply confirmation or cancellation arrives
+- **THEN** its recorded question outcome is not reopened and another question is not affected
+- **AND** a local question outcome does not establish reliable remote delivery or native execution cancellation
+
 ### Requirement: Task control tools
 
-`shepard_interrupt({taskId: string})` SHALL request native abort for a child. `shepard_stop({taskId: string})` SHALL
-cancel an unfinished child or workflow and its unfinished descendants. `shepard_close({taskId: string})` SHALL
-explicitly close only an owned child pane. Each SHALL return its current `TaskDetail` on success and follow the
-cancellation confirmation rules; none SHALL infer completion or close unrelated panes.
+`shepard_interrupt({taskId: string})` SHALL request native child abort. `shepard_stop({taskId: string})` SHALL cancel
+queued work and request cancellation of unfinished tasks and descendants. `shepard_close({taskId: string})` SHALL close
+only an owned child pane, or relinquish a pane-less queued or starting child without claiming closure/termination. Each
+SHALL return current `TaskDetail`, follow cancellation confirmation rules, and never infer completion or close unrelated
+panes.
+
+#### Scenario: Relinquish a recovered pane-less starting task
+
+- **WHEN** the parent explicitly closes a recovered child whose status is starting and no owned pane is known
+- **THEN** the assignment becomes stopped with cause close and releases its admission slot
+- **AND** no pane-close operation, pane-closed observation, or process termination is claimed
+
+#### Scenario: Close while pane acquisition is in flight
+
+- **WHEN** the parent closes a live starting child before pane acquisition reports its result
+- **THEN** the assignment becomes stopped with cause close, releases its slot, and does not dispatch its prompt
+- **AND** any later reported pane reference remains available in diagnostics without claiming unobserved closure or
+  process termination
 
 #### Scenario: Cancel queued work
 
@@ -244,15 +385,46 @@ inspection and native parent notifications, and SHALL NOT imply completion.
 
 ### Requirement: Blocking child question tool
 
-`shepard_ask({question: string})` SHALL create a parent-visible question record
-`{taskId, questionId, question, postTask}` and block until reply or cancellation. It SHALL return
-`{taskId, questionId, reply: string, postTask}` after a reply. Task control or endpoint loss SHALL release the wait with
-an error rather than invent an answer.
+`shepard_ask({question: string})` SHALL create `{taskId, questionId, question, postTask}` and block for reply or
+cancellation, returning `{taskId, questionId, reply: string, postTask}` on reply. Stop, interrupt, close,
+workflow-descendant cancellation and validated replacement SHALL cancel affected pending questions locally and
+best-effort notify the child, even during startup, independently of abort confirmation. Observed cancellation or
+endpoint loss SHALL release child waits with an error.
 
 #### Scenario: Stop a questioning child
 
 - **WHEN** a task is stopped while its child waits for a parent reply
-- **THEN** the pending question is cancelled and its call is released without a fabricated reply
+- **THEN** the parent-owned question is cancelled; when the child observes cancellation or endpoint loss, its call is
+  released without a fabricated reply
+
+#### Scenario: Delayed registration during pending control
+
+- **WHEN** a delayed question registration reaches the parent while stop or interrupt is pending for that assignment
+- **THEN** it does not create another pending parent question for the cancelling assignment
+- **AND** any question-call failure does not establish that native abort was confirmed
+
+#### Scenario: Consistent question cancellation across controls
+
+- **WHEN** stop, interrupt, close or workflow-descendant cancellation affects a pending question, including during
+  startup
+- **THEN** local question cancellation does not wait for native abort confirmation and child notification is best-effort
+- **AND** the child releases its wait when it observes cancellation, without a fabricated answer or delivery guarantee
+- **AND** legitimate later post-task interaction is not prohibited by an earlier question's cancellation
+
+#### Scenario: Questions during validated replacement
+
+- **WHEN** a validated replacement retires a connection with pending parent questions
+- **THEN** those questions are cancelled locally without waiting for the old socket's close callback
+- **AND** their history is preserved but they are no longer advertised as answerable through the replacement, and stale
+  replies fail
+- **AND** late old-channel callbacks cannot cancel legitimate replacement questions, including post-task questions
+- **AND** child notification remains best-effort, without new question generations, acknowledgements or
+  delivery-ordering guarantees
+
+#### Scenario: Invalid candidate leaves questions intact
+
+- **WHEN** an unidentified or invalid candidate arrives while the validated binding has pending parent questions
+- **THEN** it does not disturb that binding or its questions
 
 ### Requirement: Explicit child completion tool
 
@@ -296,10 +468,10 @@ decide how to handle them. Disconnected post-task communication SHALL fail expli
 
 ### Requirement: Shared bounded admission
 
-Direct and workflow child tasks SHALL share the per-parent limit from configured-execution. Starting, running, blocked,
-and idle unfinished children SHALL retain slots. Terminal assignments SHALL release slots; completed panes can remain
-open. Unknown unfinished children SHALL retain slots until an outcome is observed or explicit close relinquishes them.
-Queued work SHALL be cancellable without launching a pane.
+Direct and workflow children SHALL share configured-execution's per-parent limit. Starting/running, blocked, idle and
+unknown unfinished children SHALL retain slots; terminal outcomes or explicit close SHALL release them without requiring
+pane closure. Hiding work SHALL NOT release admission: count parent-owned execution, not the visible list. Unreferenced
+queued/pre-dispatch work SHALL NOT dispatch there; queued work SHALL remain cancellable without launching a pane.
 
 #### Scenario: Workload exceeds available slots
 
@@ -307,12 +479,31 @@ Queued work SHALL be cancellable without launching a pane.
 - **THEN** excess work remains queued until a slot is released
 - **AND** a cancelled queued task does not subsequently launch
 
+#### Scenario: Hiding work does not free admission
+
+- **WHEN** navigation hides an unfinished child that already holds an admission slot
+- **THEN** that slot remains consumed under the shared parent limit
+- **AND** hidden queued or pre-dispatch work does not dispatch into the selected branch
+
 ### Requirement: Native history and honest recovery
 
-Task references, outcomes, and session locations SHALL be retrievable from the parent's native Pi history after
-compaction. Missing connections SHALL report disconnected or unknown, not success or proof of process exit. Recovery
-SHALL NOT replay work or resurrect workflow code. A workflow whose coordinator was lost SHALL report stopped with cause
-coordinator_lost; its children's live state SHALL remain independently uncertain until observed.
+Task references, persisted outcomes and session locations SHALL remain retrievable from active native history after
+compaction. Actual cold recovery SHALL use only that validated branch without relaunch or reconstructed workflow
+execution: missing connections remain unknown/disconnected, pending questions are cancelled and lost coordinators stop
+with cause coordinator_lost. Navigation SHALL NOT apply these loss rules to retained live work or imply cross-branch
+synchronization.
+
+#### Scenario: Unreferenced launch settles after navigation
+
+- **WHEN** a pending launch settles after navigation to a branch lacking its task reference
+- **THEN** it does not append that task's facts or dispatch its assignment into the selected branch
+- **AND** already-started native operations and acquired resources remain owned, with known references in diagnostics
+
+#### Scenario: Cold recovery from older history
+
+- **WHEN** the parent actually cold-recovers from an older branch that lacks facts retained by a previous live owner
+- **THEN** recovery uses only validated records present on that branch
+- **AND** it does not backfill history, synchronize branches or reconstruct lost workflow execution
 
 #### Scenario: Parent compacts
 
@@ -324,14 +515,81 @@ coordinator_lost; its children's live state SHALL remain independently uncertain
 - **WHEN** history names a formerly active child with no current connection
 - **THEN** its known session reference and uncertain live state remain inspectable without relaunch or inferred success
 
+### Requirement: Validate Shepard replay records
+
+Replay SHALL fail fast on malformed Shepard-owned records, including invalid kinds/statuses and missing required
+identity fields, with a labeled Shepard initialization cause. It SHALL NOT skip, repair, salvage or migrate records.
+This validation SHALL cover only Shepard's own records, not Pi's native storage format or other extensions' data.
+
+#### Scenario: Malformed Shepard history
+
+- **WHEN** replay encounters a Shepard record with an invalid kind/status or missing required identity
+- **THEN** initialization fails with a labeled cause identifying the incompatible Shepard record
+- **AND** no record is silently skipped, repaired, salvaged or migrated
+
+#### Scenario: Other native history data
+
+- **WHEN** active history contains Pi entries or other extensions' records alongside valid Shepard records
+- **THEN** Shepard's replay validator does not validate those unrelated storage formats
+
 ### Requirement: Actionable operational failures
 
-Unavailable dependencies, failed startup, and broken communication SHALL produce explicit diagnostics. A failed launch
-SHALL NOT appear successfully running; partial launches SHALL identify any known owned pane or session. Shepard SHALL
-NOT fall back to another execution mode, unrestricted agent, or alternate model. Failed outcome recording SHALL NOT be
-acknowledged as accepted completion.
+Unavailable dependencies, failed startup, and broken communication SHALL produce explicit diagnostics. Before a terminal
+outcome, a failed launch SHALL NOT appear successfully running; partial launches SHALL identify any known owned pane or
+session. Shepard SHALL NOT fall back to another execution mode, unrestricted agent, or alternate model. Failed outcome
+recording SHALL NOT be acknowledged as accepted completion.
 
 #### Scenario: Herdr fails after partial startup
 
-- **WHEN** launch fails after a pane was created
-- **THEN** the parent sees the failure and any known owned pane/session reference, not a running or completed task
+- **WHEN** an unexpected launch failure is observed after pane creation but before any terminal outcome is accepted
+- **THEN** the parent sees a failed task and any known owned pane/session reference, not a running or completed task
+
+#### Scenario: Native startup fails after an accepted terminal outcome
+
+- **WHEN** an already-owned native startup operation unexpectedly fails after the task accepts a terminal outcome
+- **THEN** the failure remains observable diagnostically with any known pane or session references
+- **AND** the first accepted terminal outcome remains unchanged
+- **AND** existing publication and resource-ownership limitations still apply, without process-termination claims,
+  automatic pane closure, retries or new diagnostic persistence machinery
+
+#### Scenario: Pane acquisition settles after retirement starts
+
+- **WHEN** a pending launch reports an acquired pane after its assignment is stopped or lifecycle teardown begins
+- **THEN** known pane/session references remain available in the resulting diagnostics and the first terminal outcome
+  remains unchanged
+- **AND** unobserved pane closure or process termination is not claimed
+
+#### Scenario: Retirement between native startup commands
+
+- **WHEN** pane acquisition has been handed off and the parent retires before it returns
+- **THEN** the returned pane is claimed and its known reference is preserved in diagnostics
+- **AND** existing cancellation prevents handing off any subsequent startup command, including agent start
+- **AND** already-started native operations remain owned and are joined under their existing bounds
+- **AND** no cancellation of an already-handed-off command, process termination or automatic pane closure is promised
+
+### Requirement: Dependent-tool initialization diagnostics
+
+After parent initialization fails, dependent tools SHALL include that attempt's cause; a new attempt SHALL supersede it
+and the original rejection SHALL still reach Pi. Child reinitialization failures after readiness SHALL reach the
+task/diagnostic owner, not only an already-settled readiness wait. Accepted terminal outcomes SHALL remain unchanged and
+current initialization causes SHALL remain usable. Malformed Shepard history SHALL fail rather than be skipped or
+salvaged.
+
+#### Scenario: Initialization failure remains usable by dependent tools
+
+- **WHEN** parent initialization rejects because a Shepard-owned history record has an invalid task reference
+- **THEN** Pi receives the original rejection and subsequent dependent Shepard tool errors include its cause rather than
+  only saying not initialized
+- **AND** no history record is silently skipped or repaired
+
+#### Scenario: A later initialization attempt supersedes the cause
+
+- **WHEN** another parent initialization attempt starts after a failed attempt
+- **THEN** the previous failure is superseded normally, rather than remaining as a stale diagnostic for the new attempt
+- **AND** later failure errors identify the new cause, or successful initialization restores normal tool operation
+
+#### Scenario: Reinitialization fails after readiness
+
+- **WHEN** an already-ready child fails a later initialization attempt
+- **THEN** its current cause is surfaced through the task/diagnostic owner rather than lost in a settled readiness wait
+- **AND** any accepted terminal outcome remains unchanged

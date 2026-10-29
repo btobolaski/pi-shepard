@@ -1,0 +1,7 @@
+{
+  "name": "reviewer",
+  "description": "Review the assigned material without editing files.",
+  "model": "openai-codex/gpt-6.1-sol",
+  "tools": ["read", "grep", "find", "ls"],
+  "instructions": "Review only the assigned material. Report concrete findings, or state that none were found."
+}
