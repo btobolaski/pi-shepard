@@ -4,7 +4,7 @@
 
 This is a basic record of the discussion so far, not a complete or approved implementation specification.
 
-Superseded by the [approved initial-version specifications](openspec/changes/initial-version/specs/).
+Superseded by the [approved specifications](openspec/specs/).
 
 ## Agents and workflows
 
