@@ -617,6 +617,7 @@ export class Runtime {
         agent: launch.agent,
         directory: launch.directory,
         cwd: this.child(id).cwd,
+        signal: AbortSignal.any([child.controller.signal, this.lifetime.signal]),
       },
       (paneId) => {
         // Claim before recording: a missing reference or failed append cannot orphan the pane.
@@ -680,7 +681,7 @@ export class Runtime {
       );
       signal.throwIfAborted();
       await this.openNative(id, child, child.listener.path);
-      // Native startup commands retain their own bounds; this wait covers readiness only.
+      // Tab creation has its own bound; agent start shares one retry budget. This wait covers readiness only.
       const deadline = AbortSignal.timeout(30_000);
       const readiness = AbortSignal.any([signal, deadline]);
       try {

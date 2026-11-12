@@ -18,6 +18,16 @@ import type { Binding } from "../src/bridge.ts";
 import type { PaneAdapter } from "../src/herdr.ts";
 import type { DelegationService, PermissionProvider } from "../src/permissions.ts";
 
+export function busyError(overrides: Record<string, unknown> = {}) {
+  return Object.assign(new Error("native busy: shell still initializing"), {
+    code: 1,
+    killed: false,
+    signal: null,
+    stderr: JSON.stringify({ error: { code: "agent_pane_busy" } }),
+    ...overrides,
+  });
+}
+
 export function deferred(t: TestContext) {
   let release!: () => void;
   const gate = new Promise<void>((resolve) => {

@@ -9,7 +9,10 @@ documented `interactive-delegation-v1` support in **both** parent and child. The
 evidence of that capability. Provide that fork's public `@gotgenes/pi-permission-system` consumer module as a peer in
 Shepard's module resolution, and load its extension through Pi's normal configuration. Shepard does not install,
 upgrade, or edit the permission package. Run the parent Pi inside a Herdr-managed pane (`HERDR_ENV=1` and
-`HERDR_PANE_ID` must be present); child launches fail outside Herdr.
+`HERDR_PANE_ID` must be present); child launches fail outside Herdr. Herdr must support
+`tab create --cwd <path> --env <KEY=VALUE> --no-focus` (with repeatable `--env`) and return `result.root_pane.pane_id`
+as a string; this interface was observed in Herdr 0.9.5. Unsupported tab creation fails explicitly, without falling back
+to pane splits.
 
 ```sh
 pnpm install --frozen-lockfile
@@ -67,11 +70,14 @@ pi-permission-system owns human approvals and their lifecycle.
 
 ## Interactive startup and native semantics
 
-Launches use the parent's cwd and an owned Herdr pane, with explicit identifiers and `--no-focus`. The child starts
-normal interactive Pi with `--session-id`, the configured model/instructions, native `--tools`, and this extension. The
-assignment is **not** a command-line prompt. It is submitted through the child's `pi.sendUserMessage()` only after its
-own session, bridge, native configuration, and permission integration initialize and the required delegation
-acknowledgement arrives.
+Each direct or workflow child launches in the root pane of its own new Herdr tab, using the parent's cwd, explicit
+identifiers, and `--no-focus`. Launch preserves focus and does not split the parent or existing children. Switch among
+native tabs to inspect ongoing activity and conversation/tool output, including when no approval is pending. For
+permission decisions, switch to the tab hosting the native approval interface; pi-permission-system owns routing and
+decisions. The child starts normal interactive Pi with `--session-id`, the configured model/instructions, native
+`--tools`, and this extension. The assignment is **not** a command-line prompt. It is submitted through the child's
+`pi.sendUserMessage()` only after its own session, bridge, native configuration, and permission integration initialize
+and the required delegation acknowledgement arrives.
 
 `running` records that API handoff, not confirmation of native acceptance, queuing, or execution. Likewise,
 `shepard_send` returning `submitted: true` means only guidance was handed to Pi's API. Native preflight can remain
@@ -95,18 +101,32 @@ invalid selection errors are not replaced with Shepard policy. Allowed general-p
 powers.
 
 Startup errors report known owned pane/session references through `shepard_inspect` or diagnostics, including partial
-Herdr startup, permission initialization failure, unavailable/mismatched models, and broken communication. Native Herdr
-commands use their existing 35-second command bounds. After startup commands finish, a separate 30-second wait covers
-bridge/session/permission readiness on the current validated binding. An early acknowledgement counts only while that
-binding remains current and ready. Provider-reported initializing/unavailable state invalidates earlier readiness even
-on the same open connection; startup awaits current readiness, an actual initialization failure or readiness expiry.
-This is not a whole-launch deadline or an atomic-readiness guarantee, and failed handoffs are not retried. There is no
-alternate execution mode, unrestricted-agent fallback, or model substitution. Later live initialization failures also
-reach the task/diagnostic owner, without replacing a terminal outcome; child-tool errors retain the current cause.
-Retired initialization cancellation is not reported as a new failure. Children refuse identity-changing native
-switches/forks with an explanation from extension load. Ordinary interaction and same-session reload or resume of the
-current session file remain available. Resume shutdown is not reported as exit; genuine native cancellation observations
-still apply.
+Herdr startup, permission initialization failure, unavailable/mismatched models, and broken communication. Tab creation
+and pane close each retain their own 35-second command bound. Agent start attempts immediately and retries only an
+ordinary native code-1 exit whose complete stderr JSON reports `error.code: agent_pane_busy`: a rejected pre-launch
+attempt, not an accepted or ambiguous handoff. Retries reuse the owned pane and unchanged launch configuration, paced at
+100 ms (capped by the remaining budget). All start attempts and delays share one monotonic 35-second budget; each
+command receives only its remaining positive timeout. Other failures, including timeouts, are not retried. Budget
+exhaustion reports the last native busy cause and retains known pane/session references for inspection and explicit
+pane-scoped close.
+
+Cancellation or parent retirement releases pending retry delays and prevents another start attempt, including the first
+attempt after late pane acquisition. A command already handed off is still owned and joined under its remaining timeout;
+cancellation does not promise to abort that command, terminate Pi, or automatically close the pane. Expected
+cancellation preserves its original reason and the first terminal outcome; concurrent non-busy native failures remain
+diagnostic.
+
+After startup commands succeed, a separate 30-second wait covers bridge/session/permission readiness on the current
+validated binding. An early acknowledgement counts only while that binding remains current and ready. Provider-reported
+initializing/unavailable state invalidates earlier readiness even on the same open connection; startup awaits current
+readiness, an actual initialization failure or readiness expiry. This is not a whole-launch deadline or an
+atomic-readiness guarantee. Assignments, message handoffs, and task outcomes are never replayed by the startup retry
+policy. There is no alternate execution mode, unrestricted-agent fallback, or model substitution. Later live
+initialization failures also reach the task/diagnostic owner, without replacing a terminal outcome; child-tool errors
+retain the current cause. Retired initialization cancellation is not reported as a new failure. Children refuse
+identity-changing native switches/forks with an explanation from extension load. Ordinary interaction and same-session
+reload or resume of the current session file remain available. Resume shutdown is not reported as exit; genuine native
+cancellation observations still apply.
 
 The local bridge uses `birpc` for duplex calls, correlation, its default 60-second RPC deadline and pending-call
 closure, and `split2` for line assembly. This ordinary deadline also bounds abort and shutdown-report calls; human
@@ -130,8 +150,10 @@ release the private endpoint/temp directory. A secondary cleanup failure is repo
 `Shepard endpoint cleanup failed: ...` without replacing the causal startup error. Unexpected failures of already-owned
 native startup operations remain diagnostic with known references after a terminal outcome, without replacing that
 outcome; expected cancellation remains cancellation. Diagnostic conversion cannot bypass owned cleanup or descendant
-cancellation. Shepard does not automatically close acquired panes or delete native history. Recovered pane close owns
-and joins only the actual close operation, without creating a launch/listener/readiness owner.
+cancellation. Shepard does not automatically close acquired panes or delete native history. Explicit close remains
+pane-scoped: it sends `pane close` only for the owned pane, not `tab close`. Closing a root pane may remove its tab
+natively; Shepard neither cleans up empty tabs nor closes other panes an operator added to the tab. Recovered pane close
+owns and joins only the actual close operation, without creating a launch/listener/readiness owner.
 
 Private instruction snapshots are separate launch/session artifacts, passed through `--append-system-prompt`, not inline
 instructions or a journal. They live beside the native parent session file in its filename-stem directory (normally

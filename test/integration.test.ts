@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import {
   createAgentSession,
@@ -15,9 +16,9 @@ import { Type } from "typebox";
 import { Herdr, nativeTools, protocolTools } from "../src/herdr.ts";
 import { listen } from "../src/bridge.ts";
 import { permissionBinding, type DelegationService, type PermissionProvider } from "../src/permissions.ts";
-import { fakePi, fakePermissions, until, tempDir, resources, binding, agent } from "./harness.ts";
+import { busyError, deferred, fakePi, fakePermissions, until, tempDir, resources, binding, agent } from "./harness.ts";
 
-test("Herdr launches only the returned owned pane with native configuration", async (t) => {
+test("Herdr launches distinct tab root panes with native configuration and pane-scoped close", async (t) => {
   const directory = join(await tempDir(t), "parent-session"),
     commands: string[][] = [],
     owned: string[] = [];
@@ -27,60 +28,325 @@ test("Herdr launches only the returned owned pane with native configuration", as
   );
   t.after(() => endpoint.dispose());
   const launchBinding = { ...binding, endpoint: endpoint.path };
+  const paneIds = ["returned:p9", "returned:p10"];
+  let created = 0;
   const herdr = new Herdr(
     async (args) => {
       commands.push(args);
-      return args[0] === "pane" && args[1] === "split" ? { result: { pane: { pane_id: "returned:p9" } } } : {};
+      if (args[0] === "tab" && args[1] === "create") return { result: { root_pane: { pane_id: paneIds[created++] } } };
+      if (args[0] === "agent") assert.equal(owned.at(-1), args[6], "claim root pane before agent start");
+      return {};
     },
     { env: "1", pane: "parent:p1" },
   );
-  await herdr.open(
-    {
-      binding: launchBinding,
-      agent: {
-        ...agent,
-        instructions: "the installed instructions",
-        tools: ["-write"],
+  for (const [index, paneId] of paneIds.entries()) {
+    const childBinding = { ...launchBinding, taskId: binding.taskId + index, sessionId: binding.sessionId + index };
+    await herdr.open(
+      {
+        binding: childBinding,
+        agent: {
+          ...agent,
+          instructions: "the installed instructions",
+          tools: ["-write"],
+        },
+        cwd: "/project space",
+        directory,
       },
-      cwd: "/project space",
-      directory,
-    },
-    (id) => owned.push(id),
+      (id) => owned.push(id),
+    );
+    const slash = agent.model.indexOf("/");
+    assert.deepEqual(commands.slice(index * 2), [
+      [
+        "tab",
+        "create",
+        "--cwd",
+        "/project space",
+        "--no-focus",
+        "--env",
+        "SHEPARD_BINDING=" + JSON.stringify(childBinding),
+        "--env",
+        "PI_PERMISSION_DELEGATION_REQUIRED=1",
+      ],
+      [
+        "agent",
+        "start",
+        "shp-" + childBinding.taskId.slice(0, 24),
+        "--kind",
+        "pi",
+        "--pane",
+        paneId,
+        "--",
+        "--session-id",
+        childBinding.sessionId,
+        "--provider",
+        agent.model.slice(0, slash),
+        "--model",
+        agent.model.slice(slash + 1),
+        "--tools",
+        ["-write", ...protocolTools.map((name) => "+" + name)].join(","),
+        "--append-system-prompt",
+        join(directory, childBinding.taskId + ".md"),
+        "-e",
+        fileURLToPath(new URL("../src/index.ts", import.meta.url)),
+      ],
+    ]);
+  }
+  for (const paneId of owned) await herdr.close(paneId);
+  assert.deepEqual(
+    commands.slice(4),
+    paneIds.map((id) => ["pane", "close", id]),
   );
-  assert.deepEqual(owned, ["returned:p9"]);
-  for (const value of [
-    "--no-focus",
-    "/project space",
-    "PI_PERMISSION_DELEGATION_REQUIRED=1",
-    "SHEPARD_BINDING=" + JSON.stringify(launchBinding),
-  ])
-    assert.ok(commands[0].includes(value));
-  assert.ok(commands[1].includes("returned:p9"));
-  assert.ok(commands[1].includes("--session-id"));
+  assert.deepEqual(owned, paneIds);
+  assert.ok(!commands.flat().includes("split"));
+  assert.ok(!commands.flat().includes("parent:p1"));
   assert.ok(!commands.flat().join(" ").includes("assigned prompt"));
   assert.match(
-    await readFile(join(directory, binding.taskId + ".md"), "utf8"),
+    await readFile(join(directory, binding.taskId + "0.md"), "utf8"),
     /the installed instructions.*\n\nUse shepard_progress/,
   );
   await endpoint.dispose();
   assert.equal((await stat(directory)).mode & 0o777, 0o700);
-  assert.equal((await stat(join(directory, binding.taskId + ".md"))).mode & 0o777, 0o600);
-  assert.match(await readFile(join(directory, binding.taskId + ".md"), "utf8"), /installed instructions/);
-  await herdr.close("returned:p9");
-  assert.deepEqual(commands[2], ["pane", "close", "returned:p9"]);
+  assert.equal((await stat(join(directory, binding.taskId + "0.md"))).mode & 0o777, 0o600);
+  assert.match(await readFile(join(directory, binding.taskId + "0.md"), "utf8"), /installed instructions/);
 });
-test("Herdr rejects a non-string returned pane before claiming ownership", async (t) => {
-  const herdr = new Herdr(async () => ({ result: { pane: { pane_id: 7 } } }), {
-    env: "1",
-    pane: "parent:p1",
+for (const paneId of [undefined, 7])
+  test("Herdr rejects root pane ID " + paneId + " before ownership or startup", async (t) => {
+    const commands: string[][] = [],
+      owned: string[] = [];
+    const herdr = new Herdr(
+      async (args) => {
+        commands.push(args);
+        return { result: { root_pane: { pane_id: paneId }, pane: { pane_id: "not-the-root" } } };
+      },
+      { env: "1", pane: "parent:p1" },
+    );
+    await assert.rejects(
+      herdr.open({ binding, agent, cwd: ".", directory: await tempDir(t) }, (id) => owned.push(id)),
+      { message: "Herdr tab creation did not return result.root_pane.pane_id" },
+    );
+    assert.deepEqual(owned, []);
+    assert.deepEqual(
+      commands.map((args) => args.slice(0, 2)),
+      [["tab", "create"]],
+    );
   });
-  const owned: string[] = [];
-  await assert.rejects(
-    herdr.open({ binding, agent, cwd: ".", directory: await tempDir(t) }, (id) => owned.push(id)),
-    /result\.pane\.pane_id/,
-  );
-  assert.deepEqual(owned, []);
-});
+for (const failure of ["create", "start"])
+  test("Herdr " + failure + " rejection neither falls back nor automatically closes", async (t) => {
+    const commands: string[][] = [],
+      owned: string[] = [];
+    const error = new Error("native " + failure + " failed");
+    const herdr = new Herdr(
+      async (args) => {
+        commands.push(args);
+        if (args[1] === failure) throw error;
+        return { result: { root_pane: { pane_id: "owned-root" } } };
+      },
+      { env: "1", pane: "parent:p1" },
+    );
+    await assert.rejects(
+      herdr.open({ binding, agent, cwd: ".", directory: await tempDir(t) }, (id) => owned.push(id)),
+      (actual) => actual === error,
+    );
+    assert.deepEqual(owned, failure === "create" ? [] : ["owned-root"]);
+    assert.deepEqual(
+      commands.map((args) => args.slice(0, 2)),
+      failure === "create"
+        ? [["tab", "create"]]
+        : [
+            ["tab", "create"],
+            ["agent", "start"],
+          ],
+    );
+    if (failure === "start") {
+      assert.equal(commands[1][6], owned[0]);
+      await herdr.close(owned[0]);
+      assert.deepEqual(commands[2], ["pane", "close", "owned-root"]);
+    }
+  });
+for (const [label, error, retry] of [
+  ["ordinary busy exit", busyError(), true],
+  ["other exit code", busyError({ code: 2 }), false],
+  ["string exit code", busyError({ code: "1" }), false],
+  ["other native error", busyError({ stderr: '{"error":{"code":"pane_not_found"}}' }), false],
+  ["missing stderr", busyError({ stderr: undefined }), false],
+  ["malformed JSON", busyError({ stderr: '{"error":' }), false],
+  ["JSON with trailing text", busyError({ stderr: '{"error":{"code":"agent_pane_busy"}} trailing' }), false],
+  ["missing error code", busyError({ stderr: '{"error":{}}' }), false],
+  ["null JSON", busyError({ stderr: "null" }), false],
+  ["busy text", busyError({ stderr: "agent_pane_busy" }), false],
+  ["invalid success JSON", new Error("Herdr returned invalid JSON"), false],
+  ["transport failure", busyError({ code: "ENOENT" }), false],
+  ["timeout", busyError({ code: "ETIMEDOUT", killed: true, signal: "SIGTERM" }), false],
+  ["killed exit", busyError({ killed: true }), false],
+  ["signalled exit", busyError({ signal: "SIGTERM" }), false],
+  ["unclassifiable value", "agent_pane_busy", false],
+] as const)
+  test("Herdr start classification: " + label, async (t) => {
+    const commands: string[][] = [];
+    let starts = 0;
+    const herdr = new Herdr(
+      async (args) => {
+        commands.push(args);
+        if (args[0] === "tab") return { result: { root_pane: { pane_id: "owned-root" } } };
+        if (++starts === 1) throw error;
+        return {};
+      },
+      { env: "1", pane: "parent:p1" },
+    );
+    const opening = herdr.open({ binding, agent, cwd: ".", directory: await tempDir(t) }, () => {});
+    if (retry) await opening;
+    else await assert.rejects(opening, (actual) => actual === error);
+    assert.equal(starts, retry ? 2 : 1);
+    assert.equal(commands.filter((args) => args[0] === "tab").length, 1);
+    assert.equal(commands.filter((args) => args[0] === "pane").length, 0);
+  });
+for (const scenario of [
+  {
+    name: "busy then success",
+    advances: [1000, 1000, 0],
+    ticks: [100, 100],
+    timeouts: [35000, 33900, 32800],
+    success: true,
+  },
+  { name: "persistent busy", advances: [17000, 17000, 800], ticks: [100, 100], timeouts: [35000, 17900, 800] },
+  { name: "late timeout", advances: [34000, 900], ticks: [100], timeouts: [35000, 900], timeout: true },
+  { name: "delay reaches deadline", advances: [34900], ticks: [100], timeouts: [35000] },
+  { name: "delay capped by remaining budget", advances: [34950], ticks: [50], timeouts: [35000] },
+  { name: "scheduling past deadline", advances: [0], ticks: [35001], timeouts: [35000] },
+  { name: "sub-millisecond after command", advances: [34999.5], ticks: [], timeouts: [35000] },
+  { name: "sub-millisecond after delay", advances: [34899.5], ticks: [100], timeouts: [35000] },
+])
+  test("Herdr shared start budget: " + scenario.name, async (t) => {
+    const directory = await tempDir(t),
+      commands: string[][] = [],
+      owned: string[] = [],
+      timeouts: number[] = [],
+      entered = scenario.advances.map(() => deferred(t));
+    let now = 0;
+    t.mock.method(performance, "now", () => now);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    let lastBusy: Error;
+    const herdr = new Herdr(
+      async (args, options) => {
+        commands.push([...args]);
+        if (args[0] === "tab") {
+          assert.equal(options, undefined, "tab creation keeps its separate default bound");
+          now += 20000;
+          return { result: { root_pane: { pane_id: "owned-root" } } };
+        }
+        if (args[0] === "pane") {
+          assert.equal(options, undefined, "explicit close keeps its default bound");
+          return {};
+        }
+        assert.deepEqual(owned, ["owned-root"]);
+        const index = timeouts.length;
+        timeouts.push(options!.timeout);
+        now += scenario.advances[index];
+        entered[index].release();
+        if (scenario.success && index === scenario.advances.length - 1) return {};
+        lastBusy = busyError({
+          message: "native busy attempt " + (index + 1),
+          ...(scenario.timeout && index === 1 ? { killed: true, signal: "SIGTERM" } : {}),
+        });
+        throw lastBusy;
+      },
+      { env: "1", pane: "parent:p1" },
+    );
+    const opening = herdr.open({ binding, agent, cwd: ".", directory }, (id) => owned.push(id));
+    const checked = scenario.success
+      ? opening
+      : assert.rejects(opening, (error: Error) => {
+          if (scenario.timeout) assert.equal(error, lastBusy, "a late ambiguous timeout is never retried or wrapped");
+          else {
+            assert.match(error.message, /exhausted.*35-second budget/);
+            assert.equal(error.cause, lastBusy);
+            assert.match(error.message, new RegExp(lastBusy.message));
+          }
+          return true;
+        });
+    for (const [index, tick] of scenario.ticks.entries()) {
+      await entered[index].gate;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      now += tick;
+      t.mock.timers.tick(Math.min(100, tick));
+    }
+    await checked;
+    assert.deepEqual(timeouts, scenario.timeouts);
+    assert.ok(timeouts.every((timeout) => Number.isInteger(timeout) && timeout > 0));
+    const starts = commands.filter((args) => args[0] === "agent");
+    for (const args of starts) assert.deepEqual(args, starts[0], "reuse exact launch identity and configuration");
+    assert.equal(commands.length, 1 + timeouts.length, "one tab, no replacement, split or automatic close");
+    assert.deepEqual(owned, ["owned-root"]);
+    await herdr.close(owned[0]);
+    assert.deepEqual(commands.at(-1), ["pane", "close", "owned-root"]);
+  });
+for (const when of ["before acquisition", "at ownership"])
+  test("Herdr claims the pane but never starts after cancellation " + when, async (t) => {
+    const controller = new AbortController(),
+      reason = new Error("startup cancelled"),
+      commands: string[][] = [],
+      owned: string[] = [];
+    if (when === "before acquisition") controller.abort(reason);
+    const herdr = new Herdr(
+      async (args) => {
+        commands.push(args);
+        return { result: { root_pane: { pane_id: "owned-root" } } };
+      },
+      { env: "1", pane: "parent:p1" },
+    );
+    await assert.rejects(
+      herdr.open({ binding, agent, cwd: ".", directory: await tempDir(t), signal: controller.signal }, (id) => {
+        owned.push(id);
+        if (when === "at ownership") controller.abort(reason);
+      }),
+      (error) => error === reason,
+    );
+    assert.deepEqual(owned, ["owned-root"]);
+    assert.deepEqual(
+      commands.map((args) => args.slice(0, 2)),
+      [["tab", "create"]],
+    );
+  });
+for (const result of ["pending delay", "outstanding busy", "outstanding non-busy"])
+  test("Herdr cancellation preserves reason and joins " + result, async (t) => {
+    const directory = await tempDir(t),
+      entered = deferred(t),
+      command = deferred(t),
+      controller = new AbortController(),
+      reason = new Error("original cancellation reason"),
+      failure = result === "outstanding non-busy" ? new Error("late native failure") : busyError();
+    let starts = 0,
+      settled = false;
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const herdr = new Herdr(
+      async (args, options) => {
+        if (args[0] === "tab") return { result: { root_pane: { pane_id: "owned-root" } } };
+        starts++;
+        assert.deepEqual(Object.keys(options!), ["timeout"], "no abort signal is passed to the subprocess");
+        entered.release();
+        if (result !== "pending delay") await command.gate;
+        throw failure;
+      },
+      { env: "1", pane: "parent:p1" },
+    );
+    const opening = herdr.open({ binding, agent, cwd: ".", directory, signal: controller.signal }, () => {});
+    const checked = assert
+      .rejects(opening, (error) => error === (result === "outstanding non-busy" ? failure : reason))
+      .then(() => {
+        settled = true;
+      });
+    await entered.gate;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    controller.abort(reason);
+    if (result !== "pending delay") {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(settled, false, "cancellation cannot abandon a handed-off command");
+      command.release();
+    }
+    await checked; // In the delay case, settles without advancing the retry timer.
+    t.mock.timers.runAll();
+    assert.equal(starts, 1);
+  });
 test("Herdr refuses launch outside a managed pane", async (t) => {
   const herdr = new Herdr(
     async () => {

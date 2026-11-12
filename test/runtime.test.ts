@@ -7,9 +7,9 @@ import { once } from "node:events";
 import { dirname } from "node:path";
 
 import { connect, type ChildMethods } from "../src/bridge.ts";
-import type { PaneAdapter } from "../src/herdr.ts";
+import { Herdr, type PaneAdapter } from "../src/herdr.ts";
 import { terminal, errorText, type TaskDetail } from "../src/types.ts";
-import { deferred, failOnceClose, holdStartupReturn, until, captureServer } from "./harness.ts";
+import { busyError, deferred, failOnceClose, holdStartupReturn, until, captureServer } from "./harness.ts";
 import { fixture, assertCompleted } from "./runtime-fixture.ts";
 
 for (const field of ["model", "cwd"])
@@ -543,6 +543,118 @@ for (const candidate of ["silent", "disconnected"])
     assert.equal(f.runtime.get(id).status, "running");
   });
 
+test("direct and workflow busy starts share admission but have independent panes, budgets and readiness waits", async (t) => {
+  const f = await fixture(t, { limit: 1 }),
+    open = f.panes.open,
+    inputs = new Map<string, Parameters<PaneAdapter["open"]>[0]>(),
+    startup = new Map<string, ReturnType<typeof deferred>>(),
+    attempts = new Map<string, number[]>(),
+    commands: string[][] = [],
+    claims: string[] = [];
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const timeout = t.mock.method(AbortSignal, "timeout", () => new AbortController().signal);
+  const herdr = new Herdr(
+    async (args, options) => {
+      commands.push(args);
+      if (args[0] === "tab") {
+        const identity = JSON.parse(args[6].slice("SHEPARD_BINDING=".length));
+        return { result: { root_pane: { pane_id: "busy-" + identity.taskId } } };
+      }
+      const input = inputs.get(args[6])!,
+        id = input.binding.taskId;
+      const seen = attempts.get(id) ?? [];
+      seen.push(options!.timeout);
+      attempts.set(id, seen);
+      if (seen.length === 1) {
+        now += 10000;
+        throw busyError();
+      }
+      await open(input, () => {}); // An early exact-session readiness handshake, before native startup returns.
+      await startup.get(id)!.gate;
+      return {};
+    },
+    { env: "1", pane: "parent:p1" },
+  );
+  t.mock.method(f.panes, "open", (input: Parameters<PaneAdapter["open"]>[0], owned: (id: string) => void) => {
+    inputs.set("busy-" + input.binding.taskId, input);
+    startup.set(input.binding.taskId, deferred(t));
+    return herdr.open(input, (pane) => {
+      claims.push(pane);
+      owned(pane);
+    });
+  });
+  const direct = await f.runtime.start("test", "direct busy assignment");
+  const { id: workflow } = await f.workflow(
+    'export default async ctx=>{const child=await ctx.run("one",{agent:"test",prompt:"workflow busy assignment"});return {response:child.response};};',
+  );
+  await until(() => f.runtime.get(workflow).children.length === 1 && "sessionFile" in f.runtime.get(direct));
+  const nested = f.runtime.get(workflow).children[0];
+  assert.equal(f.runtime.get(nested).status, "queued");
+  assert.equal(timeout.mock.callCount(), 0, "busy startup and an early handshake do not consume readiness time");
+  assert.deepEqual(f.children.get(direct)!.messages, []);
+  assert.equal(commands.filter((args) => args[0] === "tab").length, 1);
+  startup.get(direct)!.release();
+  await f.running(direct);
+  assert.deepEqual(f.children.get(direct)!.messages, ["direct busy assignment"]);
+  assert.equal(timeout.mock.callCount(), 1);
+  await f.complete(direct);
+  await until(() => "sessionFile" in f.runtime.get(nested));
+  assert.equal(f.runtime.get(nested).status, "starting");
+  assert.equal(timeout.mock.callCount(), 1);
+  assert.deepEqual(f.children.get(nested)!.messages, []);
+  startup.get(nested)!.release();
+  await f.running(nested);
+  assert.deepEqual(f.children.get(nested)!.messages, ["workflow busy assignment"]);
+  assert.equal(timeout.mock.callCount(), 2);
+  assert.ok(timeout.mock.calls.every((call) => call.arguments[0] === 30000));
+  await f.complete(nested);
+  assert.equal((await f.settled(workflow)).status, "completed");
+  assert.equal(f.runtime.summaries().length, 3, "exactly two assignments and one workflow");
+  assert.equal(f.children.size, 2);
+  assert.deepEqual(claims, ["busy-" + direct, "busy-" + nested]);
+  assert.notEqual(f.bindings.get(direct)!.sessionId, f.bindings.get(nested)!.sessionId);
+  assert.deepEqual(
+    [...attempts.values()],
+    [
+      [35000, 25000],
+      [35000, 25000],
+    ],
+  );
+  assert.equal(commands.filter((args) => args[0] === "tab").length, 2);
+  assert.deepEqual(f.closed, []);
+});
+test("busy budget exhaustion fails with retained pane/session references and no automatic close", async (t) => {
+  const f = await fixture(t);
+  let now = 0,
+    starts = 0;
+  t.mock.method(performance, "now", () => now);
+  const timeout = t.mock.method(AbortSignal, "timeout", () => new AbortController().signal);
+  const herdr = new Herdr(
+    async (args) => {
+      if (args[0] === "tab") return { result: { root_pane: { pane_id: "exhausted-pane" } } };
+      starts++;
+      now += 35000;
+      throw busyError({ message: "last native busy cause" });
+    },
+    { env: "1", pane: "parent:p1" },
+  );
+  t.mock.method(f.panes, "open", herdr.open.bind(herdr));
+  const id = await f.runtime.start("test", "never submitted");
+  const task = await f.settled(id);
+  assert.ok(task.kind === "child" && task.status === "failed");
+  assert.match(task.error, /exhausted.*35-second budget.*last native busy cause/);
+  assert.equal(task.paneId, "exhausted-pane");
+  assert.equal(task.paneOpen, true);
+  assert.ok(task.sessionId);
+  assert.equal(starts, 1);
+  assert.equal(timeout.mock.callCount(), 0);
+  assert.equal(f.children.size, 0);
+  assert.deepEqual(f.closed, []);
+  await f.runtime.control(id, "close");
+  assert.deepEqual(f.closed, ["exhausted-pane"]);
+  assert.equal(f.runtime.get(id).status, "failed", "close preserves the first terminal outcome");
+});
 for (const outcome of ["completed", "stopped"] as const)
   test("late native startup failure preserves " + outcome + " and remains observable", async (t) => {
     const startup = deferred(t),

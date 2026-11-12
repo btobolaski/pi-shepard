@@ -16,7 +16,7 @@ import { childExtension } from "../src/child.ts";
 import { connect, type Binding, type ChildMethods } from "../src/bridge.ts";
 import { Catalog } from "../src/catalog.ts";
 import { isReference, parseRecord, type TaskDetail } from "../src/types.ts";
-import { deferred, fakePi, fakePermissions, until, tempDir, binding, agent } from "./harness.ts";
+import { busyError, deferred, fakePi, fakePermissions, until, tempDir, binding, agent } from "./harness.ts";
 
 // Capture before all test mocks: nested mock cleanup can leave an earlier fixture wrapper installed.
 const openNative = Herdr.prototype.open;
@@ -1165,6 +1165,67 @@ test("a hidden workflow result cannot be accepted without required outcome recor
   assert.ok(task.status === "failed" && /absent/.test(task.error));
   assert.equal("result" in task, false);
 });
+for (const busy of [true, false])
+  test(
+    "real close joins cancelled native start and preserves " + (busy ? "busy cancellation" : "non-busy diagnostics"),
+    async (t) => {
+      const f = await running(t),
+        held = holdCall(t),
+        commands: string[][] = [],
+        failure = busyError({
+          message: busy ? "native busy" : "native late failure",
+          stderr: JSON.stringify({ error: { code: busy ? "agent_pane_busy" : "pane_not_found" } }),
+        });
+      let signal: AbortSignal | undefined;
+      const herdr = new Herdr(
+        async (args) => {
+          commands.push(args);
+          if (args[0] === "tab") return { result: { root_pane: { pane_id: "cancelled-start-pane" } } };
+          await held.wait();
+          throw failure;
+        },
+        { env: "1", pane: "parent-pane" },
+      );
+      t.mock.method(Herdr.prototype, "open", (input: Parameters<Herdr["open"]>[0], owned: (id: string) => void) => {
+        signal = input.signal;
+        return openNative.call(herdr, input, owned);
+      });
+      const close = t.mock.method(Herdr.prototype, "close", async (_paneId: string) => {});
+      const started = (await f.tool("shepard_start", { agent: "test", prompt: "must not dispatch" })).details as {
+        taskId: string;
+      };
+      await until(held.entered);
+      let settled = false;
+      const closing = f.tool("shepard_close", started).then(() => {
+        settled = true;
+      });
+      await until(() => signal?.aborted === true);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(settled, false);
+      const before = (await f.tool("shepard_inspect", started)).details as TaskDetail;
+      assert.ok(before.status === "stopped" && before.cause === "close");
+      held.release();
+      await closing;
+      const after = (await f.tool("shepard_inspect", started)).details as TaskDetail;
+      assert.ok(after.kind === "child" && after.status === "stopped" && after.cause === "close");
+      assert.equal(after.paneId, "cancelled-start-pane");
+      assert.equal(commands.length, 2, "one tab and one start, no retry after cancellation");
+      assert.deepEqual(
+        close.mock.calls.map((call) => call.arguments),
+        [["cancelled-start-pane"]],
+      );
+      const diagnostics = f.diagnostics.filter(
+        (message) => message.includes(started.taskId) && message.includes("native startup failed"),
+      );
+      assert.equal(diagnostics.length, busy ? 0 : 1);
+      if (!busy) {
+        assert.match(diagnostics[0], /native late failure/);
+        assert.ok(diagnostics[0].includes(after.sessionId));
+        assert.match(diagnostics[0], /cancelled-start-pane/);
+      }
+      assert.equal(f.children.size, 1, "no child session or assignment was created by the rejected start");
+    },
+  );
 for (const reason of ["reload", "quit"])
   test("real parent " + reason + " joins late acquisition and retains diagnostics without recording", async (t) => {
     const f = await running(t);
@@ -1174,7 +1235,7 @@ for (const reason of ["reload", "quit"])
       async (args) => {
         commands.push(args);
         await held.wait();
-        return { result: { pane: { pane_id: "late-shutdown-pane" } } };
+        return { result: { root_pane: { pane_id: "late-shutdown-pane" } } };
       },
       { env: "1", pane: "parent-pane" },
     );
@@ -1194,7 +1255,7 @@ for (const reason of ["reload", "quit"])
     await shutdown;
     assert.deepEqual(
       commands.map((args) => args.slice(0, 2)),
-      [["pane", "split"]],
+      [["tab", "create"]],
     );
     assert.equal(f.children.size, 1);
     assert.ok([...f.children.values()].every((child) => !child.messages.includes("never dispatched")));
