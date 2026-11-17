@@ -73,6 +73,7 @@ export async function fixture(
   }
   const host = makeHost(history);
   const panes: PaneAdapter = {
+    checkParent: () => {},
     open: async (input, owned) => {
       owned("pane-" + input.binding.taskId);
       bindings.set(input.binding.taskId, input.binding);

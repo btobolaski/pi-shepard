@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { stat } from "node:fs/promises";
+import fs, { stat } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { setTimeout as delay } from "node:timers/promises";
 import { createConnection, Server } from "node:net";
 import { once } from "node:events";
@@ -156,6 +157,29 @@ test("completed outcomes remain immutable while the TUI stays usable", async (t)
   assert.match(closed.diagnostic ?? "", /^Owned pane closed;/);
   assert.equal(f.runtime.get(id).status, "completed");
   assert.equal(f.closed.length, 1);
+});
+test("missing parent workspace is reported before bridge allocation", async (t) => {
+  const f = await fixture(t);
+  const command = t.mock.fn(async () => ({}));
+  const herdr = new Herdr(command, { env: "1", pane: "parent:p1" });
+  t.mock.method(f.panes, "checkParent", herdr.checkParent.bind(herdr));
+  const open = t.mock.method(f.panes, "open", herdr.open.bind(herdr));
+  const allocate = t.mock.method(fs, "mkdtemp", async () => {
+    throw new Error("bridge directory unavailable");
+  });
+  syncBuiltinESMExports();
+  try {
+    const id = await f.runtime.start("test", "never"),
+      task = await f.settled(id);
+    assert.ok(task.kind === "child" && task.status === "failed");
+    assert.match(task.error, /HERDR_WORKSPACE_ID/);
+    assert.equal(allocate.mock.callCount(), 0);
+    assert.equal(open.mock.callCount(), 0);
+    assert.equal(command.mock.callCount(), 0);
+  } finally {
+    allocate.mock.restore();
+    syncBuiltinESMExports();
+  }
 });
 test("startup failure before acquiring a pane releases the endpoint directory", async (t) => {
   const f = await fixture(t);
@@ -574,7 +598,7 @@ test("direct and workflow busy starts share admission but have independent panes
       await startup.get(id)!.gate;
       return {};
     },
-    { env: "1", pane: "parent:p1" },
+    { env: "1", pane: "parent:p1", workspace: "parent-workspace" },
   );
   t.mock.method(f.panes, "open", (input: Parameters<PaneAdapter["open"]>[0], owned: (id: string) => void) => {
     inputs.set("busy-" + input.binding.taskId, input);
@@ -621,7 +645,14 @@ test("direct and workflow busy starts share admission but have independent panes
       [35000, 25000],
     ],
   );
-  assert.equal(commands.filter((args) => args[0] === "tab").length, 2);
+  assert.deepEqual(
+    commands.filter((args) => args[0] === "tab").map((args) => args.slice(-2)),
+    [
+      ["--workspace", "parent-workspace"],
+      ["--workspace", "parent-workspace"],
+    ],
+    "both direct and queued workflow tabs target the parent workspace",
+  );
   assert.deepEqual(f.closed, []);
 });
 test("busy budget exhaustion fails with retained pane/session references and no automatic close", async (t) => {
@@ -637,7 +668,7 @@ test("busy budget exhaustion fails with retained pane/session references and no 
       now += 35000;
       throw busyError({ message: "last native busy cause" });
     },
-    { env: "1", pane: "parent:p1" },
+    { env: "1", pane: "parent:p1", workspace: "parent-workspace" },
   );
   t.mock.method(f.panes, "open", herdr.open.bind(herdr));
   const id = await f.runtime.start("test", "never submitted");

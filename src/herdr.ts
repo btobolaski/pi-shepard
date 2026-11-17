@@ -41,6 +41,8 @@ function paneBusy(error: unknown): boolean {
   }
 }
 export interface PaneAdapter {
+  /** Validate parent identity once per admitted child, before allocating launch resources. */
+  checkParent(): void;
   open(
     input: {
       binding: Binding;
@@ -54,19 +56,37 @@ export interface PaneAdapter {
   ): Promise<void>;
   close(paneId: string): Promise<void>;
 }
+type ParentIdentity = { env?: string; pane?: string; workspace?: string };
 export class Herdr implements PaneAdapter {
   private command: HerdrCommand;
-  private caller: { env?: string; pane?: string };
-  constructor(command = herdrCommand, caller = { env: process.env.HERDR_ENV, pane: process.env.HERDR_PANE_ID }) {
+  private caller: ParentIdentity;
+  constructor(
+    command = herdrCommand,
+    caller: ParentIdentity = {
+      env: process.env.HERDR_ENV,
+      pane: process.env.HERDR_PANE_ID,
+      workspace: process.env.HERDR_WORKSPACE_ID,
+    },
+  ) {
     this.command = command;
     this.caller = caller;
+  }
+  checkParent(): void {
+    this.parentWorkspace();
+  }
+  private parentWorkspace(): string {
+    const { env, pane, workspace } = this.caller;
+    if (env !== "1" || !pane || !workspace)
+      throw new Error(
+        "Launch the parent Pi in a Herdr-managed pane with HERDR_ENV=1 and nonempty HERDR_PANE_ID and HERDR_WORKSPACE_ID",
+      );
+    return workspace;
   }
   async open(
     { binding, agent, cwd, directory, signal }: Parameters<PaneAdapter["open"]>[0],
     owned: (paneId: string) => void,
   ): Promise<void> {
-    if (this.caller.env !== "1" || !this.caller.pane)
-      throw new Error("Shepard requires a Herdr-managed parent pane (HERDR_ENV=1 and HERDR_PANE_ID)");
+    const workspace = this.parentWorkspace();
     await mkdir(directory, { recursive: true, mode: 0o700 });
     const instructions = join(directory, binding.taskId + ".md");
     await writeFile(
@@ -85,6 +105,8 @@ export class Herdr implements PaneAdapter {
       "SHEPARD_BINDING=" + JSON.stringify(binding),
       "--env",
       "PI_PERMISSION_DELEGATION_REQUIRED=1",
+      "--workspace",
+      workspace,
     ]);
     const paneId = (response as { result?: { root_pane?: { pane_id?: unknown } } })?.result?.root_pane?.pane_id;
     if (typeof paneId !== "string") throw new Error("Herdr tab creation did not return result.root_pane.pane_id");

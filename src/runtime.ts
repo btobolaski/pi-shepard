@@ -667,6 +667,7 @@ export class Runtime {
     const signal = child.controller.signal;
     try {
       signal.throwIfAborted();
+      this.panes.checkParent();
       child.listener = await listen(
         (socket) => this.accept(id, child, socket),
         (error) => {

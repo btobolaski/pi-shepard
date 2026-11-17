@@ -8,11 +8,12 @@ Requires Node 22.19+, Pi with native tool selection/exclusion, Herdr, and the op
 documented `interactive-delegation-v1` support in **both** parent and child. The public npm package's version is not
 evidence of that capability. Provide that fork's public `@gotgenes/pi-permission-system` consumer module as a peer in
 Shepard's module resolution, and load its extension through Pi's normal configuration. Shepard does not install,
-upgrade, or edit the permission package. Run the parent Pi inside a Herdr-managed pane (`HERDR_ENV=1` and
-`HERDR_PANE_ID` must be present); child launches fail outside Herdr. Herdr must support
-`tab create --cwd <path> --env <KEY=VALUE> --no-focus` (with repeatable `--env`) and return `result.root_pane.pane_id`
-as a string; this interface was observed in Herdr 0.9.5. Unsupported tab creation fails explicitly, without falling back
-to pane splits.
+upgrade, or edit the permission package. Run the parent Pi inside a Herdr-managed pane with `HERDR_ENV=1` and nonempty
+`HERDR_PANE_ID` and `HERDR_WORKSPACE_ID`. If these prerequisites are not met, an admitted child fails before bridge
+setup with a diagnostic listing the required environment variables. Herdr must support
+`tab create --workspace <id> --cwd <path> --env <KEY=VALUE> --no-focus` (with repeatable `--env`) and return
+`result.root_pane.pane_id` as a string; this interface was observed in Herdr 0.9.5. Tab creation failures do not fall
+back to another workspace or to pane splits.
 
 ```sh
 pnpm install --frozen-lockfile
@@ -70,14 +71,15 @@ pi-permission-system owns human approvals and their lifecycle.
 
 ## Interactive startup and native semantics
 
-Each direct or workflow child launches in the root pane of its own new Herdr tab, using the parent's cwd, explicit
-identifiers, and `--no-focus`. Launch preserves focus and does not split the parent or existing children. Switch among
-native tabs to inspect ongoing activity and conversation/tool output, including when no approval is pending. For
-permission decisions, switch to the tab hosting the native approval interface; pi-permission-system owns routing and
-decisions. The child starts normal interactive Pi with `--session-id`, the configured model/instructions, native
-`--tools`, and this extension. The assignment is **not** a command-line prompt. It is submitted through the child's
-`pi.sendUserMessage()` only after its own session, bridge, native configuration, and permission integration initialize
-and the required delegation acknowledgement arrives.
+Each direct or workflow child launches in the root pane of its own new Herdr tab in the workspace captured at parent Pi
+startup, even while another workspace is visible. Shepard does not track manual parent-tab moves. Launch uses the
+parent's cwd, explicit identifiers, and `--no-focus`: it preserves the visible workspace and focused tab without
+splitting existing panes. Switch among native tabs to inspect ongoing activity and conversation/tool output, including
+when no approval is pending. For permission decisions, switch to the tab hosting the native approval interface;
+pi-permission-system owns routing and decisions. The child starts normal interactive Pi with `--session-id`, the
+configured model/instructions, native `--tools`, and this extension. The assignment is **not** a command-line prompt. It
+is submitted through the child's `pi.sendUserMessage()` only after its own session, bridge, native configuration, and
+permission integration initialize and the required delegation acknowledgement arrives.
 
 `running` records that API handoff, not confirmation of native acceptance, queuing, or execution. Likewise,
 `shepard_send` returning `submitted: true` means only guidance was handed to Pi's API. Native preflight can remain
@@ -330,5 +332,6 @@ failures were each observed to return nonzero and were removed.
 
 OpenSpec task 5.2 is one operator-assisted integration smoke pass, not a recurring acceptance campaign. It covers one
 configured interactive child, one human permission request, guidance/question/reply, explicit completion and retained
-TUI. Later changes use automated checks, not repeated manual evidence gathering. Implementation review does not
-constitute whole-change release acceptance; this change remains unarchived.
+TUI. Automated checks are the default for later changes. The recorded two-workspace smoke for
+`subagents-in-parent-workspace` applies only to that change. Implementation review does not constitute whole-change
+release acceptance.

@@ -112,6 +112,7 @@ async function running(t: test.TestContext, configure?: (fake: ReturnType<typeof
   let child!: ReturnType<typeof fakePi>;
   let launch!: Binding;
   const children = new Map<string, ReturnType<typeof fakePi>>();
+  t.mock.method(Herdr.prototype, "checkParent", () => {});
   t.mock.method(Herdr.prototype, "open", async (input: Parameters<Herdr["open"]>[0], owned: (id: string) => void) => {
     owned("owned-pane");
     launch = input.binding;
@@ -1082,7 +1083,7 @@ test("historical references do not manufacture execution and recovered close own
   assert.ok(historical);
   manager.branch(anchor);
   const f = await parent(t, manager);
-  const launch = t.mock.method(Herdr.prototype, "open", async () => {
+  const launch = t.mock.method(Herdr.prototype, "checkParent", () => {
     throw new Error("must not relaunch");
   });
   manager.branch(historical);
@@ -1184,7 +1185,7 @@ for (const busy of [true, false])
           await held.wait();
           throw failure;
         },
-        { env: "1", pane: "parent-pane" },
+        { env: "1", pane: "parent-pane", workspace: "parent-workspace" },
       );
       t.mock.method(Herdr.prototype, "open", (input: Parameters<Herdr["open"]>[0], owned: (id: string) => void) => {
         signal = input.signal;
@@ -1237,7 +1238,7 @@ for (const reason of ["reload", "quit"])
         await held.wait();
         return { result: { root_pane: { pane_id: "late-shutdown-pane" } } };
       },
-      { env: "1", pane: "parent-pane" },
+      { env: "1", pane: "parent-pane", workspace: "parent-workspace" },
     );
     t.mock.method(Herdr.prototype, "open", openNative.bind(herdr));
     const close = t.mock.method(Herdr.prototype, "close", async () => {});
