@@ -261,16 +261,19 @@ export default function shepard(pi: ExtensionAPI): void {
   );
   tool(
     "shepard_interrupt",
-    "Request native child abort; retain its pane and report unconfirmed controls honestly.",
+    "Request native child abort; retain its pane or terminal and report unconfirmed controls.",
     ref,
     (input) => active().control(input.taskId, "interrupt"),
   );
-  tool("shepard_stop", "Stop unfinished work and workflow descendants without closing completed panes.", ref, (input) =>
-    active().control(input.taskId, "stop"),
+  tool(
+    "shepard_stop",
+    "Stop unfinished work and workflow descendants without closing panes or terminals.",
+    ref,
+    (input) => active().control(input.taskId, "stop"),
   );
   tool(
     "shepard_close",
-    "Explicitly close only the selected owned child pane, preserving native history.",
+    "Explicitly close only the selected owned child pane or core terminal, preserving native history.",
     ref,
     (input) => active().control(input.taskId, "close"),
   );

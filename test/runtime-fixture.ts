@@ -7,7 +7,7 @@ import { pathToFileURL } from "node:url";
 import { Catalog } from "../src/catalog.ts";
 import { Runtime, type Host } from "../src/runtime.ts";
 import { childExtension } from "../src/child.ts";
-import type { PaneAdapter } from "../src/herdr.ts";
+import type { NativeAdapter } from "../src/herdr.ts";
 import type { Binding } from "../src/bridge.ts";
 import type { TaskRecord } from "../src/types.ts";
 import { fakePi, fakePermissions, until, agent } from "./harness.ts";
@@ -72,10 +72,10 @@ export async function fixture(
     return host;
   }
   const host = makeHost(history);
-  const panes: PaneAdapter = {
+  const panes: NativeAdapter = {
     checkParent: () => {},
     open: async (input, owned) => {
-      owned("pane-" + input.binding.taskId);
+      owned({ kind: "pane", id: "pane-" + input.binding.taskId, open: true });
       bindings.set(input.binding.taskId, input.binding);
       if (options.fail) throw new Error("Herdr startup failed after pane creation");
       const child = fakePi(input.binding),
@@ -97,8 +97,8 @@ export async function fixture(
       childExtension(child.pi, input.binding, async () => permission.provider);
       if (!options.delay) await child.emit("session_start");
     },
-    close: async (id) => {
-      closed.push(id);
+    close: async (resource) => {
+      closed.push(resource.id);
     },
   };
   const runtime = new Runtime(host, new Catalog(home, () => {}), panes);

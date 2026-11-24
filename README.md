@@ -4,16 +4,24 @@ Operator-configured interactive Pi children in Herdr and trusted installed workf
 
 ## Install
 
-Requires Node 22.19+, Pi with native tool selection/exclusion, Herdr, and the operator's pi-permission-system fork with
-documented `interactive-delegation-v1` support in **both** parent and child. The public npm package's version is not
-evidence of that capability. Provide that fork's public `@gotgenes/pi-permission-system` consumer module as a peer in
-Shepard's module resolution, and load its extension through Pi's normal configuration. Shepard does not install,
-upgrade, or edit the permission package. Run the parent Pi inside a Herdr-managed pane with `HERDR_ENV=1` and nonempty
-`HERDR_PANE_ID` and `HERDR_WORKSPACE_ID`. If these prerequisites are not met, an admitted child fails before bridge
-setup with a diagnostic listing the required environment variables. Herdr must support
-`tab create --workspace <id> --cwd <path> --env <KEY=VALUE> --no-focus` (with repeatable `--env`) and return
-`result.root_pane.pane_id` as a string; this interface was observed in Herdr 0.9.5. Tab creation failures do not fall
-back to another workspace or to pane splits.
+Requires Node 22.19+, Pi with native tool selection/exclusion, either Herdr host below, and the operator's
+pi-permission-system fork with documented `interactive-delegation-v1` support in **both** parent and child. The public
+npm package's version is not evidence of that capability. Provide that fork's public `@gotgenes/pi-permission-system`
+consumer module as a peer in Shepard's module resolution, and load its extension through Pi's normal configuration.
+Shepard does not install, upgrade, or edit the permission package.
+
+- **Herdr core (with or without Desktop):** Run the parent Pi inside a terminal started by core, which sets
+  `HC_TERMINAL_ID`. A nonempty value selects local core even if TUI markers are present. Requires `hc` and `pi` on the
+  parent's PATH, with the Pi path usable by core. Shepard uses `hc connect` with `terminal.run` for startup and
+  `terminal.get` / `terminal.kill` for close (hc 0.1.20). Desktop and the TUI CLI are not required. Shepard supplies the
+  binding and required-permission marker; other child environment comes from core, not the parent Pi. Put any required
+  environment-based configuration where the core daemon can see it. Shepard supports local core terminals only.
+- **Herdr TUI:** Otherwise, the parent needs `HERDR_ENV=1` and nonempty `HERDR_PANE_ID` and `HERDR_WORKSPACE_ID`. The
+  `herdr` CLI must support `tab create --workspace <id> --cwd <path> --env <KEY=VALUE> --no-focus` (repeatable `--env`)
+  and return `result.root_pane.pane_id` as a string, as observed in Herdr 0.9.5. Core is not required.
+
+Catalog access needs neither host. Missing parent identity fails at admission before bridge setup. Native failures never
+fall back to another host, workspace or pane layout.
 
 ```sh
 pnpm install --frozen-lockfile
@@ -71,15 +79,15 @@ pi-permission-system owns human approvals and their lifecycle.
 
 ## Interactive startup and native semantics
 
-Each direct or workflow child launches in the root pane of its own new Herdr tab in the workspace captured at parent Pi
-startup, even while another workspace is visible. Shepard does not track manual parent-tab moves. Launch uses the
-parent's cwd, explicit identifiers, and `--no-focus`: it preserves the visible workspace and focused tab without
-splitting existing panes. Switch among native tabs to inspect ongoing activity and conversation/tool output, including
-when no approval is pending. For permission decisions, switch to the tab hosting the native approval interface;
-pi-permission-system owns routing and decisions. The child starts normal interactive Pi with `--session-id`, the
-configured model/instructions, native `--tools`, and this extension. The assignment is **not** a command-line prompt. It
-is submitted through the child's `pi.sendUserMessage()` only after its own session, bridge, native configuration, and
-permission integration initialize and the required delegation acknowledgement arrives.
+Direct and workflow children use the same launcher. In core, each child is an interactive native sub-agent of its parent
+terminal. Shepard issues no Desktop tab, peek, split, or focus commands. Herdr documents grouping by parent in Desktop's
+default agents view; these checks do not verify that rendering. In the TUI only, each child gets the root pane of a new
+no-focus tab in the parent's captured workspace, even when another workspace is visible. Shepard does not track manual
+parent-tab moves. Use the native child view or tab to inspect activity and interact with Pi; pi-permission-system owns
+permission routing and decisions. Both launchers use the parent's cwd and start normal interactive Pi with
+`--session-id`, the configured model/instructions, native `--tools`, and this extension. The assignment is **not** a
+command-line prompt. It is submitted through the child's `pi.sendUserMessage()` only after its own session, bridge,
+native configuration, and permission integration initialize and the required delegation acknowledgement arrives.
 
 `running` records that API handoff, not confirmation of native acceptance, queuing, or execution. Likewise,
 `shepard_send` returning `submitted: true` means only guidance was handed to Pi's API. Native preflight can remain
@@ -102,19 +110,22 @@ unknown-tool diagnostics, nested calls, and later tool activation; this is not a
 invalid selection errors are not replaced with Shepard policy. Allowed general-purpose execution retains its normal host
 powers.
 
-Startup errors report known owned pane/session references through `shepard_inspect` or diagnostics, including partial
-Herdr startup, permission initialization failure, unavailable/mismatched models, and broken communication. Tab creation
-and pane close each retain their own 35-second command bound. Agent start attempts immediately and retries only an
-ordinary native code-1 exit whose complete stderr JSON reports `error.code: agent_pane_busy`: a rejected pre-launch
-attempt, not an accepted or ambiguous handoff. Retries reuse the owned pane and unchanged launch configuration, paced at
-100 ms (capped by the remaining budget). All start attempts and delays share one monotonic 35-second budget; each
-command receives only its remaining positive timeout. Other failures, including timeouts, are not retried. Budget
-exhaustion reports the last native busy cause and retains known pane/session references for inspection and explicit
-pane-scoped close.
+Startup errors report known owned resource/session references through `shepard_inspect` or diagnostics, including
+partial Herdr startup, permission initialization failure, unavailable/mismatched models, and broken communication. Core
+uses one 35-second-bounded `terminal.run` without wait or parent notification. An absolute Pi path bypasses a template
+named `pi`, so startup flags remain process arguments. Pending or finished launches fail startup. Malformed replies do
+not confirm startup or closure, and unconfirmed launches are not retried. TUI tab creation and pane close each keep
+their own 35-second command bound. Tab-create errors report a failure category, not the command line or binding. TUI
+agent start attempts immediately and retries only an ordinary native code-1 exit whose complete stderr JSON reports
+`error.code: agent_pane_busy`: a rejected pre-launch attempt, not an accepted or ambiguous handoff. Retries reuse the
+owned pane and unchanged launch configuration, paced at 100 ms (capped by the remaining budget). All start attempts and
+delays share one monotonic 35-second budget; each command receives only its remaining positive timeout. Other failures,
+including timeouts, are not retried. Budget exhaustion reports the last native busy cause and retains known pane/session
+references for inspection and explicit pane-scoped close.
 
 Cancellation or parent retirement releases pending retry delays and prevents another start attempt, including the first
 attempt after late pane acquisition. A command already handed off is still owned and joined under its remaining timeout;
-cancellation does not promise to abort that command, terminate Pi, or automatically close the pane. Expected
+cancellation does not promise to abort that command, terminate Pi, or automatically close a resource. Expected
 cancellation preserves its original reason and the first terminal outcome; concurrent non-busy native failures remain
 diagnostic.
 
@@ -141,21 +152,23 @@ oversized input close the connection; invalid application payloads return readab
 directories and launch identity provide cooperative routing, not OS isolation or a durable mailbox. Caller-wait
 cancellation does not cancel remote execution: the library retains its call until reply, timeout or closure. Native
 model abort is a separate operation. Retiring a validated binding, including explicit close, reports disconnected
-independently of task outcome or pane/process lifetime. Inspect uncertain state rather than resubmitting work.
+independently of task outcome or resource/process lifetime. Inspect uncertain state rather than resubmitting work.
 
-The parent Runtime directly owns launch work, socket/RPC, listener/temp directory and acquired pane references; there is
-no separate lifecycle/protocol forwarding owner. Ownership is independent of publication. Teardown joins pending native
-acquisition/commands and the actual IPC cleanup attempt, not unobserved model or process termination. Failed disposal is
-not retried automatically, and all observed cleanup failures remain visible with their causes. Completion releases
-admission without destroying that owner or the retained interactive session. Failure before pane acquisition attempts to
-release the private endpoint/temp directory. A secondary cleanup failure is reported as
-`Shepard endpoint cleanup failed: ...` without replacing the causal startup error. Unexpected failures of already-owned
-native startup operations remain diagnostic with known references after a terminal outcome, without replacing that
-outcome; expected cancellation remains cancellation. Diagnostic conversion cannot bypass owned cleanup or descendant
-cancellation. Shepard does not automatically close acquired panes or delete native history. Explicit close remains
-pane-scoped: it sends `pane close` only for the owned pane, not `tab close`. Closing a root pane may remove its tab
-natively; Shepard neither cleans up empty tabs nor closes other panes an operator added to the tab. Recovered pane close
-owns and joins only the actual close operation, without creating a launch/listener/readiness owner.
+The parent Runtime directly owns launch work, socket/RPC, listener/temp directory and acquired resource references;
+there is no separate lifecycle/protocol forwarding owner. Ownership is independent of publication. Teardown joins
+pending native acquisition/commands and the actual IPC cleanup attempt, not unobserved model or process termination.
+Failed disposal is not retried automatically, and all observed cleanup failures remain visible with their causes.
+Completion releases admission without destroying that owner or the retained interactive session. Startup failure without
+an open recorded resource attempts to release the private endpoint/temp directory. A secondary cleanup failure is
+reported as `Shepard endpoint cleanup failed: ...` without replacing the causal startup error. Unexpected failures of
+already-owned native startup operations remain diagnostic with known references after a terminal outcome, without
+replacing that outcome; expected cancellation remains cancellation. Diagnostic conversion cannot bypass owned cleanup or
+descendant cancellation. Shepard does not automatically close acquired resources or delete native history. Explicit
+close routes by the recorded kind. For TUI it sends `pane close` only for the owned pane, not `tab close`. Closing a
+root pane may remove its tab natively; Shepard neither cleans up empty tabs nor closes other panes added to that tab.
+For core it checks the task's ownership label on the selected core before sending `terminal.kill`. A verified finished
+terminal already counts as closed; missing or mismatched ownership or an unconfirmed kill does not. Recovered close runs
+only the native close operation, without creating a launch, listener or readiness owner.
 
 Private instruction snapshots are separate launch/session artifacts, passed through `--append-system-prompt`, not inline
 instructions or a journal. They live beside the native parent session file in its filename-stem directory (normally
@@ -180,7 +193,7 @@ Each is a separate native Pi tool with only these inputs:
 | `shepard_reply`     | `{taskId, questionId, message}` | `{taskId, questionId, replied: true}`          |
 | `shepard_interrupt` | `{taskId}`                      | Current `TaskDetail`                           |
 | `shepard_stop`      | `{taskId}`                      | Current `TaskDetail`                           |
-| `shepard_close`     | `{taskId}`                      | Current `TaskDetail`                           |
+| `shepard_close`     | `{taskId}`                      | Current `TaskDetail` on success                |
 
 `taskIds` must be nonempty and `timeoutMs` an integer from **1 through 2,147,483,647 milliseconds**, inclusive. Larger
 values fail before a timer is created; they are never clamped. Wait returns on a selected terminal task or pending
@@ -191,18 +204,19 @@ natively for the next parent turn; questions and terminal outcomes use native fo
 
 Task summaries contain `taskId`, `kind`, `parentSessionId`, `status`, and `activity`; child summaries include
 `connection` and workflow-child `parentTaskId`; stopped records include `cause`. Details add `children`, `questions`,
-and `progress` arrays. Child identity includes `agent`, `model`, `cwd`, `sessionId`, and known `sessionFile`, `paneId`,
-`paneOpen`. Completed children contain `response`; completed workflows contain JSON `result`; failures contain `error`.
+and `progress` arrays. Child identity includes `agent`, `model`, `cwd`, `sessionId`, and known `sessionFile`. A known
+child resource is `resource: { kind, id, open }`, with kind `"pane"` or `"terminal"`. Completed children contain
+`response`; completed workflows contain JSON `result`; failures contain `error`.
 
 Statuses are `queued`, `starting`, `running`, `completed`, `failed`, `stopped`. Activity is independently `working`,
 `idle`, `waiting_for_parent`, `waiting_for_permission`, or `unknown`. Connection is independently `connected`,
 `disconnected`, or `unknown`. The first terminal outcome is immutable. Idleness, assistant text, process exit,
-settlement, and pane closure never imply success.
+settlement, and native closure never imply success.
 
 Interrupt and close apply only to child tasks; workflow tasks support stop, not interrupt or close. Past initialization,
-interrupt requests native abort on a retained child regardless of assignment status and retains the pane. Queued or
+interrupt requests native abort on a retained child regardless of assignment status and retains the resource. Queued or
 pre-dispatch children are cancelled synchronously without a native abort request. Stop cancels queued work and requests
-cancellation of unfinished assignments and their pending questions, without closing completed panes. Question
+cancellation of unfinished assignments and their pending questions, without closing native resources. Question
 cancellation is shared across stop, interrupt, close and affected workflow descendants, including early startup. Local
 cancellation precedes native abort confirmation or joining startup/close work; child notification is best-effort. Stale
 replies fail, and delayed registration during pending control cannot create another pending question. Observed local
@@ -212,21 +226,28 @@ task outcome does not confirm cancellation. An unfinished assignment remains unf
 `abort()` return nor an idle snapshot confirms cancellation. Shepard observes native aborted settlement and
 manual-compaction cancellation separately; manual compaction does not emit `agent_settled`. A non-aborted
 manual-compaction failure fails an unfinished assignment with its native diagnostic; an existing terminal outcome stays
-unchanged. Closing a known owned pane relinquishes admission but warns that process termination is not independently
-confirmed. Close relinquishes the assignment before the native pane request; a failed request does not revive it. A live
-or recovered pane-less queued/starting assignment can also be relinquished without claiming pane closure or process
-termination. Late acquisition remains owned and is reported without changing the first outcome. After retirement during
-acquisition, Shepard claims the returned pane but hands off no further startup command, including agent start.
-Cancellation of already-handed-off commands is not promised. A pane unknown when close was requested is not
-automatically closed. A later explicit close of the now-known pane still owns and joins its actual native close, even
-while the earlier pane-less request waits for acquisition. No control deletes native history. Idle, blocked, and
-disconnected unfinished children retain admission slots; terminal assignments release them even when their panes stay
-open. Hidden unfinished work still occupies its slot, and hidden queued or pre-dispatch work does not dispatch into the
-selected branch. List and pre-turn reminders omit hidden tasks. Inspect, send, reply, wait and public control require
-current-branch references. Hidden references fail with `Shepard task is absent from the current branch` before a new
-public control request begins. Internal workflow cancellation and cleanup still reach hidden owned work. Operations
-started while visible remain owned after navigation, although returning their branch-scoped detail can then fail with
-that error. Completion cannot be acknowledged on a branch without its required outcome record.
+unchanged. Close relinquishes admission before attempting native closure. It returns current branch-visible `TaskDetail`
+only after joined IPC cleanup succeeds and either native closure is confirmed (including an owned core terminal verified
+as already finished) or a queued or starting assignment with no known resource is relinquished. Relinquishment alone
+does not claim closure or termination. Unverified ownership, native close failure, unconfirmed closure, and IPC cleanup
+failure fail that call with its own cause; if native close and cleanup both fail, the call reports both. A later retry
+does not change an earlier caller's result. Use `shepard_inspect` for the latest state: it can show `open: false` after
+a cleanup failure, or show a relinquished assignment without a resource. Repeating a confirmed close does not retry the
+native operation. Neither close outcome acknowledges a Pi abort: inspection and replay retain the outstanding
+`pendingControl`, unknown activity, and the abort explanation. Confirmed closure clears the previous auxiliary
+diagnostic, not the pending abort. Close returns no stale detail if the parent retires or the task is no longer visible.
+Late acquisition remains owned and is reported without changing the first outcome. After retirement during acquisition,
+Shepard hands off no further startup command, including TUI agent start. Cancellation of already-handed-off commands is
+not promised. A resource unknown when close was requested is not automatically closed. A later explicit close of the
+now-known resource still owns and joins its native operation, even while the earlier request waits for acquisition. No
+control deletes native history. Idle, blocked, and disconnected unfinished children retain admission slots; terminal
+assignments release them even when their resources stay open. Hidden unfinished work still occupies its slot, and hidden
+queued or pre-dispatch work does not dispatch into the selected branch. List and pre-turn reminders omit hidden tasks.
+Inspect, send, reply, wait and public control require current-branch references. Hidden references fail with
+`Shepard task is absent from the current branch` before a new public control request begins. Internal workflow
+cancellation and cleanup still reach hidden owned work. Operations started while visible remain owned after navigation,
+although returning their branch-scoped detail can then fail with that error. Completion cannot be acknowledged on a
+branch without its required outcome record.
 
 ## Child tools and retained sessions
 
@@ -290,7 +311,7 @@ nothing. Shepard checks Pi's actual current branch at each existing-task append,
 pre-dispatch boundary, including asynchronous continuations and the interval before its post-tree handler runs. Hidden
 work retains ownership but cannot publish or dispatch there. Already-handed-off native operations/messages cannot be
 recalled or promised branch-pinned delivery. Only actual parent shutdown/reload retires the owner and joins pending
-native work; known late pane/session references remain in diagnostics, not another branch or a recovery store.
+native work; known late resource/session references remain in diagnostics, not another branch or a recovery store.
 
 Actual cold reconstruction uses only validated Shepard records on the active branch, not abandoned alternatives. Live
 facts may exceed an older branch's persisted history; navigation does not synchronize or backfill them. The next model
@@ -306,11 +327,12 @@ parent endpoint server error records disconnected/unknown with a diagnostic, not
 workflow coordinators become stopped with `coordinator_lost`, independently of their children's uncertain state. Current
 live connections are required for guidance, replies and abort confirmation. A child extension reload can rebind to its
 still live parent endpoint without replay. Parent endpoint loss requires inspection, not automatic recovery. Replay
-validates Shepard record kinds, statuses, required identity, paired pane fields and JSON-compatible workflow results.
-Malformed records fail with a labeled initialization cause; validation does not cover Pi's storage format or other
-extensions' data. If parent initialization fails, dependent tools include that attempt's original cause; a new attempt
-supersedes it. Pi still receives the initialization rejection. Invalid native history may fail startup; records are not
-silently skipped, repaired or salvaged.
+validates Shepard record kinds, statuses, required identity, resources and JSON-compatible workflow results. The
+recorded open state is not a liveness check. Only child records can contain a tagged resource. Records with either
+legacy pane field are rejected. Malformed records fail with a labeled initialization cause; validation does not cover
+Pi's storage format or other extensions' data. If parent initialization fails, dependent tools include that attempt's
+original cause; a new attempt supersedes it. Pi still receives the initialization rejection. Invalid native history may
+fail startup; records are not silently skipped, repaired or salvaged.
 
 Acceptance of completion follows native `appendEntry()`, not an fsync check or delivery guarantee. A lost
 acknowledgement fails the child's call while any recorded result remains inspectable. Do not replay to repair an
@@ -329,6 +351,11 @@ uses treefmt as the sole formatting authority, with TypeScript at 120 columns an
 Tests use controlled Herdr and documented permission boundaries, real local sockets, native Pi package loading, native
 tool selection, and native branch/compaction storage without language-model calls. Deliberate assertion/type/format
 failures were each observed to return nonzero and were removed.
+
+An early isolated probe on hc 0.1.20 observed bare `pi` starting a harmless operator template's command. Using Pi's
+absolute path started Pi 1.6.0 itself with its startup flags in the process arguments. Repository tests assert what
+Shepard sends, not how a live core resolves templates. The broader core and Desktop smoke tests were not run; the tests
+do not verify Desktop's sidebar rendering.
 
 OpenSpec task 5.2 is one operator-assisted integration smoke pass, not a recurring acceptance campaign. It covers one
 configured interactive child, one human permission request, guidance/question/reply, explicit completion and retained

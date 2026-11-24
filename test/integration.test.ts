@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFile, stat } from "node:fs/promises";
-import { join } from "node:path";
+import fs, { mkdir, readFile, stat, symlink, unlink, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -16,9 +17,21 @@ import { Type } from "typebox";
 import { Herdr, nativeTools, protocolTools } from "../src/herdr.ts";
 import { listen } from "../src/bridge.ts";
 import { permissionBinding, type DelegationService, type PermissionProvider } from "../src/permissions.ts";
-import { busyError, deferred, fakePi, fakePermissions, until, tempDir, resources, binding, agent } from "./harness.ts";
+import {
+  busyError,
+  deferred,
+  fakePi,
+  fakePermissions,
+  until,
+  tempDir,
+  mockPiPath,
+  resources,
+  binding,
+  agent,
+} from "./harness.ts";
 
 const managedParent = { env: "1", pane: "parent:p1", workspace: "parent-workspace" };
+const coreChild = { address: "t7", parent: "t1", state: "live", labels: { "shepard.task": binding.taskId } };
 
 test("Herdr targets each parent workspace and owns distinct root panes", async (t) => {
   const directory = join(await tempDir(t), "parent-session"),
@@ -59,7 +72,7 @@ test("Herdr targets each parent workspace and owns distinct root panes", async (
         cwd: "/project space",
         directory,
       },
-      (id) => owned.push(id),
+      (resource) => owned.push(resource.id),
     );
     const slash = agent.model.indexOf("/");
     assert.deepEqual(commands.slice(index * 2), [
@@ -101,7 +114,8 @@ test("Herdr targets each parent workspace and owns distinct root panes", async (
     ]);
   }
   const beforeClose = commands.length;
-  for (const [index, { herdr }] of launches.entries()) await herdr.close(owned[index]);
+  for (const [index, { herdr }] of launches.entries())
+    await herdr.close({ kind: "pane", id: owned[index], open: true }, binding.taskId);
   assert.deepEqual(
     commands.slice(beforeClose),
     paneIds.map((id) => ["pane", "close", id]),
@@ -119,7 +133,7 @@ test("Herdr targets each parent workspace and owns distinct root panes", async (
   assert.equal((await stat(join(directory, binding.taskId + "0.md"))).mode & 0o777, 0o600);
   assert.match(await readFile(join(directory, binding.taskId + "0.md"), "utf8"), /installed instructions/);
 });
-for (const paneId of [undefined, 7])
+for (const paneId of [undefined, "", 7])
   test("Herdr rejects root pane ID " + paneId + " before ownership or startup", async (t) => {
     const commands: string[][] = [],
       owned: string[] = [];
@@ -128,7 +142,7 @@ for (const paneId of [undefined, 7])
       return { result: { root_pane: { pane_id: paneId }, pane: { pane_id: "not-the-root" } } };
     }, managedParent);
     await assert.rejects(
-      herdr.open({ binding, agent, cwd: ".", directory: await tempDir(t) }, (id) => owned.push(id)),
+      herdr.open({ binding, agent, cwd: ".", directory: await tempDir(t) }, (resource) => owned.push(resource.id)),
       { message: "Herdr tab creation did not return result.root_pane.pane_id" },
     );
     assert.deepEqual(owned, []);
@@ -137,37 +151,54 @@ for (const paneId of [undefined, 7])
       [["tab", "create"]],
     );
   });
-for (const failure of ["create", "start"])
-  test("Herdr " + failure + " rejection neither falls back nor automatically closes", async (t) => {
-    const commands: string[][] = [],
-      owned: string[] = [];
-    const error = new Error("native " + failure + " failed");
-    const herdr = new Herdr(async (args) => {
-      commands.push(args);
-      if (args[1] === failure) throw error;
-      return { result: { root_pane: { pane_id: "owned-root" } } };
-    }, managedParent);
-    await assert.rejects(
-      herdr.open({ binding, agent, cwd: ".", directory: await tempDir(t) }, (id) => owned.push(id)),
-      (actual) => actual === error,
-    );
-    assert.deepEqual(owned, failure === "create" ? [] : ["owned-root"]);
-    assert.deepEqual(
-      commands.map((args) => args.slice(0, 2)),
-      failure === "create"
-        ? [["tab", "create"]]
-        : [
-            ["tab", "create"],
-            ["agent", "start"],
-          ],
-    );
-    assert.deepEqual(commands[0].slice(-2), ["--workspace", "parent-workspace"]);
-    if (failure === "start") {
-      assert.equal(commands[1][6], owned[0]);
-      await herdr.close(owned[0]);
-      assert.deepEqual(commands[2], ["pane", "close", "owned-root"]);
-    }
-  });
+for (const [failure, native, diagnostic] of [
+  ["create", { code: 1 }, /command failed.*unconfirmed/],
+  ["create", { code: "ENOENT" }, /herdr not found/],
+  ["create", { killed: true }, /timed out.*unconfirmed/],
+  ["start", {}, undefined],
+] as const)
+  test(
+    "Herdr " + failure + " rejection (" + JSON.stringify(native) + ") neither falls back nor automatically closes",
+    async (t) => {
+      const commands: string[][] = [],
+        owned: string[] = [];
+      const error = new Error("native " + failure + " failed");
+      const herdr = new Herdr(async (args) => {
+        commands.push(args);
+        if (args[1] === failure) {
+          if (failure === "create") throw Object.assign(new Error(args.join(" ")), native);
+          throw error;
+        }
+        return { result: { root_pane: { pane_id: "owned-root" } } };
+      }, managedParent);
+      await assert.rejects(
+        herdr.open({ binding, agent, cwd: ".", directory: await tempDir(t) }, (resource) => owned.push(resource.id)),
+        (actual: Error) => {
+          if (!diagnostic) return actual === error;
+          assert.match(actual.message, diagnostic);
+          assert.doesNotMatch(actual.message, /SHEPARD_BINDING/);
+          assert.equal(actual.cause, undefined);
+          return true;
+        },
+      );
+      assert.deepEqual(owned, failure === "create" ? [] : ["owned-root"]);
+      assert.deepEqual(
+        commands.map((args) => args.slice(0, 2)),
+        failure === "create"
+          ? [["tab", "create"]]
+          : [
+              ["tab", "create"],
+              ["agent", "start"],
+            ],
+      );
+      assert.deepEqual(commands[0].slice(-2), ["--workspace", "parent-workspace"]);
+      if (failure === "start") {
+        assert.equal(commands[1][6], owned[0]);
+        await herdr.close({ kind: "pane", id: owned[0], open: true }, binding.taskId);
+        assert.deepEqual(commands[2], ["pane", "close", "owned-root"]);
+      }
+    },
+  );
 for (const [label, error, retry] of [
   ["ordinary busy exit", busyError(), true],
   ["other exit code", busyError({ code: 2 }), false],
@@ -251,7 +282,7 @@ for (const scenario of [
       });
       throw lastBusy;
     }, managedParent);
-    const opening = herdr.open({ binding, agent, cwd: ".", directory }, (id) => owned.push(id));
+    const opening = herdr.open({ binding, agent, cwd: ".", directory }, (resource) => owned.push(resource.id));
     const checked = scenario.success
       ? opening
       : assert.rejects(opening, (error: Error) => {
@@ -276,7 +307,7 @@ for (const scenario of [
     for (const args of starts) assert.deepEqual(args, starts[0], "reuse exact launch identity and configuration");
     assert.equal(commands.length, 1 + timeouts.length, "one tab, no replacement, split or automatic close");
     assert.deepEqual(owned, ["owned-root"]);
-    await herdr.close(owned[0]);
+    await herdr.close({ kind: "pane", id: owned[0], open: true }, binding.taskId);
     assert.deepEqual(commands.at(-1), ["pane", "close", "owned-root"]);
   });
 for (const when of ["before acquisition", "at ownership"])
@@ -291,8 +322,8 @@ for (const when of ["before acquisition", "at ownership"])
       return { result: { root_pane: { pane_id: "owned-root" } } };
     }, managedParent);
     await assert.rejects(
-      herdr.open({ binding, agent, cwd: ".", directory: await tempDir(t), signal: controller.signal }, (id) => {
-        owned.push(id);
+      herdr.open({ binding, agent, cwd: ".", directory: await tempDir(t), signal: controller.signal }, (resource) => {
+        owned.push(resource.id);
         if (when === "at ownership") controller.abort(reason);
       }),
       (error) => error === reason,
@@ -354,9 +385,239 @@ test("Herdr open rejects an invalid parent even without preflight", async (t) =>
   const directory = join(await tempDir(t), "launch");
   const command = t.mock.fn(async () => ({}));
   const herdr = new Herdr(command, { ...managedParent, workspace: "" });
-  await assert.rejects(herdr.open({ binding, agent, cwd: ".", directory }, assert.fail), /HERDR_WORKSPACE_ID/);
+  await assert.rejects(
+    herdr.open({ binding, agent, cwd: ".", directory }, () => assert.fail("unexpected ownership")),
+    /HERDR_WORKSPACE_ID/,
+  );
   assert.equal(command.mock.callCount(), 0);
   await assert.rejects(stat(directory), { code: "ENOENT" });
+});
+async function launchFixture(t: test.TestContext, prepend?: string[]) {
+  return {
+    pi: await mockPiPath(t, prepend),
+    directory: await tempDir(t),
+    tui: t.mock.fn(async () => ({ result: { root_pane: { pane_id: "p9" } } })),
+  };
+}
+for (const [label, caller, host] of [
+  ["core only", { terminal: "t1" }, "core"],
+  ["TUI only", managedParent, "tui"],
+  ["both", { ...managedParent, terminal: "t4" }, "core"],
+  ["empty core ID", { ...managedParent, terminal: "" }, "tui"],
+  ["neither", {}, "invalid"],
+  ["partial TUI", { env: "1", pane: "parent:p1" }, "invalid"],
+] as const)
+  test("selects parent host: " + label, async (t) => {
+    const prepend = [];
+    if (label === "core only") {
+      const notFile = await tempDir(t),
+        notExecutable = await tempDir(t);
+      await mkdir(join(notFile, "pi"));
+      await writeFile(join(notExecutable, "pi"), "", { mode: 0o600 });
+      prepend.push(notFile, notExecutable);
+    }
+    const { directory, pi, tui } = await launchFixture(t, prepend);
+    const core = t.mock.fn(async (program: string, args: string[], input: string, timeout: number) => {
+      assert.equal(program, "hc");
+      assert.deepEqual(args, ["connect"]);
+      assert.equal(timeout, 35_000);
+      assert.ok(input.endsWith("\n"));
+      assert.deepEqual(JSON.parse(input), {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "terminal.run",
+        params: {
+          argv: [
+            pi,
+            "--session-id",
+            binding.sessionId,
+            "--provider",
+            "p",
+            "--model",
+            "m",
+            "--tools",
+            nativeTools(agent.tools),
+            "--append-system-prompt",
+            join(directory, binding.taskId + ".md"),
+            "-e",
+            fileURLToPath(new URL("../src/index.ts", import.meta.url)),
+          ],
+          cwd: "/project space",
+          parent: "terminal" in caller ? caller.terminal : undefined,
+          no_notify: true,
+          labels: { "shepard.task": binding.taskId },
+          env: { SHEPARD_BINDING: JSON.stringify(binding), PI_PERMISSION_DELEGATION_REQUIRED: "1" },
+        },
+      });
+      return JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        result: { ...coreChild, parent: "terminal" in caller ? caller.terminal : undefined },
+      });
+    });
+    const herdr = new Herdr(tui, caller, core);
+    const owned: unknown[] = [];
+    const open = () =>
+      herdr.open({ binding, agent, cwd: "/project space", directory }, (resource) => owned.push(resource));
+    if (host === "invalid") {
+      assert.throws(() => herdr.checkParent(), /HC_TERMINAL_ID.*HERDR_WORKSPACE_ID/);
+      await assert.rejects(open(), /HC_TERMINAL_ID.*HERDR_WORKSPACE_ID/);
+    } else {
+      herdr.checkParent();
+      await open();
+    }
+    assert.equal(core.mock.callCount(), host === "core" ? 1 : 0);
+    assert.equal(tui.mock.callCount(), host === "tui" ? 2 : 0);
+    assert.deepEqual(
+      owned,
+      host === "invalid"
+        ? []
+        : [host === "core" ? { kind: "terminal", id: "t7", open: true } : { kind: "pane", id: "p9", open: true }],
+    );
+    if (host === "core") assert.ok((await stat(join(directory, binding.taskId + ".md"))).isFile());
+  });
+test("core does not run a terminal after cancellation before native handoff", async (t) => {
+  const { directory, tui } = await launchFixture(t);
+  const core = t.mock.fn(async () => assert.fail("unexpected native handoff"));
+  const herdr = new Herdr(tui, { terminal: "t1" }, core);
+  const reason = new Error("cancel before handoff");
+  await assert.rejects(
+    herdr.open({ binding, agent, cwd: ".", directory, signal: AbortSignal.abort(reason) }, () =>
+      assert.fail("unexpected ownership"),
+    ),
+    (error) => error === reason,
+  );
+  assert.equal(core.mock.callCount(), 0);
+  assert.equal(tui.mock.callCount(), 0);
+});
+for (const [label, result, openState, error] of [
+  ["finished", { state: "finished", reason: null }, false, /not live/],
+  ["malformed finished reason", { state: "finished", reason: 42 }, true, /malformed terminal state/],
+  ["missing state", { state: undefined }, true, /malformed terminal state/],
+  ["pending", { state: "finished", reason: "spawn_pending" }, true, /spawn is pending/],
+  ["missing address", { address: undefined }, undefined, /no verifiable/],
+  ["remote address", { address: "remote/t7" }, undefined, /no verifiable/],
+  ["parent reused as child", { address: "t1" }, undefined, /no verifiable/],
+  ["wrong parent", { parent: "t2" }, undefined, /no verifiable/],
+  ["wrong label", { labels: { "shepard.task": "other" } }, undefined, /no verifiable/],
+] as const)
+  test("core launch validates " + label, async (t) => {
+    const { directory, tui } = await launchFixture(t);
+    const core = t.mock.fn(async () => JSON.stringify({ jsonrpc: "2.0", id: 1, result: { ...coreChild, ...result } }));
+    const herdr = new Herdr(tui, { ...managedParent, terminal: "t1" }, core);
+    const owned: unknown[] = [];
+    await assert.rejects(
+      herdr.open({ binding, agent, cwd: ".", directory }, (resource) => owned.push(resource)),
+      error,
+    );
+    assert.deepEqual(owned, openState === undefined ? [] : [{ kind: "terminal", id: "t7", open: openState }]);
+    assert.equal(core.mock.callCount(), 1);
+    assert.equal(tui.mock.callCount(), 0);
+  });
+for (const [label, failure, diagnostic] of [
+  ["missing pi", undefined, /Cannot find an executable pi/],
+  ["missing hc", { code: "ENOENT" }, /hc not found/],
+  ["timeout", { killed: true }, /timed out.*unconfirmed/],
+  ["native spawn error", { kind: "spawn_failed" }, /spawn_failed/],
+  ["invalid JSON", {}, /no valid JSON reply/],
+  ["wrong envelope ID", { reply: { id: 2, result: coreChild } }, /unexpected reply/],
+  ["ambiguous result and error", { reply: { result: coreChild, error: null } }, /unexpected reply/],
+  ["null error only", { reply: { error: null } }, /unexpected reply/],
+  ["absent result", { reply: {} }, /no terminal result/],
+  ["unknown error kind", { kind: "unexpected_kind" }, /native RPC error/],
+] as const)
+  test("core reports " + label + " once without leaking its environment", async (t) => {
+    const { directory, pi, tui } = await launchFixture(t);
+    if (!failure) await unlink(pi);
+    const core = t.mock.fn(async (_program: string, _args: string[], input: string) => {
+      if (failure && "kind" in failure)
+        return JSON.stringify({ jsonrpc: "2.0", id: 1, error: { message: input, data: failure } });
+      if (failure && ("code" in failure || "killed" in failure)) throw Object.assign(new Error(input), failure);
+      if (failure && "reply" in failure)
+        return JSON.stringify(Object.assign({ jsonrpc: "2.0", id: 1, diagnostic: input }, failure.reply));
+      return "unexpected stdout containing: " + input;
+    });
+    const herdr = new Herdr(tui, { ...managedParent, terminal: "t1" }, core);
+    await assert.rejects(
+      herdr.open({ binding, agent, cwd: ".", directory }, () => assert.fail("unexpected ownership")),
+      (error: Error) => {
+        assert.match(error.message, diagnostic);
+        assert.doesNotMatch(String(error), /SHEPARD_BINDING|PERMISSION_DELEGATION_REQUIRED/);
+        assert.equal(error.cause, undefined);
+        return true;
+      },
+    );
+    assert.equal(core.mock.callCount(), failure ? 1 : 0);
+    assert.equal(tui.mock.callCount(), 0);
+  });
+test("core never searches the working directory for Pi when PATH is unset", async (t) => {
+  const { directory, pi, tui } = await launchFixture(t);
+  t.mock.method(process, "cwd", () => dirname(pi));
+  delete process.env.PATH;
+  const core = t.mock.fn(async () => assert.fail("must not launch project-local pi"));
+  const herdr = new Herdr(tui, { terminal: "t1" }, core);
+  await assert.rejects(
+    herdr.open({ binding, agent, cwd: ".", directory }, () => assert.fail("unexpected ownership")),
+    /Cannot find an executable pi/,
+  );
+  assert.equal(core.mock.callCount(), 0);
+  assert.equal(tui.mock.callCount(), 0);
+});
+for (const mode of ["empty", "relative", "absolute"] as const)
+  test("core resolves Pi with native " + mode + " PATH traversal", async (t) => {
+    const { directory, pi, tui } = await launchFixture(t);
+    const cwd = dirname(pi);
+    let expectedPi = pi;
+    if (mode === "empty") process.env.PATH = "";
+    else {
+      const releases = await tempDir(t);
+      await mkdir(join(releases, "v1"));
+      await mkdir(join(releases, "bin"));
+      await mkdir(join(cwd, "bin"));
+      await symlink(join(releases, "v1"), join(cwd, "current"), "dir");
+      await writeFile(join(cwd, "bin", "pi"), "wrong Pi", { mode: 0o700 });
+      expectedPi = join(releases, "bin", "pi");
+      await writeFile(expectedPi, "expected Pi", { mode: 0o700 });
+      process.env.PATH = (mode === "absolute" ? cwd + "/" : "") + "current/../bin";
+    }
+    t.mock.method(process, "cwd", () => cwd);
+    const core = t.mock.fn(async (_program: string, _args: string[], input: string) => {
+      const executable = JSON.parse(input).params.argv[0];
+      assert.ok(isAbsolute(executable));
+      assert.equal((await stat(executable)).ino, (await stat(expectedPi)).ino);
+      return JSON.stringify({ jsonrpc: "2.0", id: 1, result: { ...coreChild, address: "t1b", reason: null } });
+    });
+    const herdr = new Herdr(tui, { terminal: "t1" }, core);
+    const owned: unknown[] = [];
+    await herdr.open({ binding, agent, cwd: "/different-child-cwd", directory }, (resource) => owned.push(resource));
+    assert.deepEqual(owned, [{ kind: "terminal", id: "t1b", open: true }]);
+    assert.equal(core.mock.callCount(), 1);
+  });
+test("core reports cancellation when Pi lookup fails after cancellation", async (t) => {
+  const { directory, pi, tui } = await launchFixture(t);
+  const controller = new AbortController(),
+    cancelled = new Error("cancelled during lookup");
+  const probe = t.mock.method(fs, "stat", async (path: string) => {
+    assert.equal(path, pi);
+    controller.abort(cancelled);
+    throw new Error("missing Pi");
+  });
+  syncBuiltinESMExports();
+  const core = t.mock.fn(async () => assert.fail("must not launch after cancellation"));
+  try {
+    const herdr = new Herdr(tui, { terminal: "t1" }, core);
+    await assert.rejects(
+      herdr.open({ binding, agent, cwd: ".", directory, signal: controller.signal }, () =>
+        assert.fail("unexpected ownership"),
+      ),
+      (error) => error === cancelled,
+    );
+    assert.equal(probe.mock.callCount(), 1);
+    assert.equal(core.mock.callCount(), 0);
+  } finally {
+    probe.mock.restore();
+    syncBuiltinESMExports();
+  }
 });
 for (const [entries, expected] of [
   [

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { childExtension } from "../src/child.ts";
 import { listen, connect, socketRpc, type Channel, type ChildMethods, type ParentMethods } from "../src/bridge.ts";
 import { protocolTools } from "../src/herdr.ts";
-import { terminal, type ChildTask } from "../src/types.ts";
+import { terminal } from "../src/types.ts";
 import { deferred, fakePi, holdStartupReturn, fakePermissions, until, binding as identity } from "./harness.ts";
 import { fixture } from "./runtime-fixture.ts";
 
@@ -119,14 +119,8 @@ test("assignment follows the bound native configuration", async (t) => {
   assert.equal(identity.childCwd, process.cwd());
   const task = f.runtime.get(id);
   assert.ok(task.kind === "child");
-  assert.equal(task.paneId, "pane-" + id);
-  assert.equal(task.paneOpen, true);
-  const { paneId: _id, paneOpen: _open, ...unlocated } = task;
-  // @ts-expect-error Known pane identity requires the paired open-state field.
-  const idOnly: ChildTask = { ...unlocated, paneId: "unpaired" };
-  // @ts-expect-error Known pane open-state requires the paired identity field.
-  const openOnly: ChildTask = { ...unlocated, paneOpen: true };
-  void [idOnly, openOnly];
+  assert.deepEqual(task.resource, { kind: "pane", id: "pane-" + id, open: true });
+  assert.ok(!("paneId" in task) && !("paneOpen" in task));
 });
 test("native API handoff does not prove acceptance or execution", async (t) => {
   const f = await fixture(t),

@@ -45,7 +45,7 @@ type Reference = {
   parentSessionId: string;
   diagnostic?: string;
 };
-type PaneState = { paneId: string; paneOpen: boolean } | { paneId?: never; paneOpen?: never };
+export type OwnedResource = { kind: "pane" | "terminal"; id: string; open: boolean };
 type ChildState = Reference & {
   kind: "child";
   parentTaskId?: string;
@@ -55,8 +55,8 @@ type ChildState = Reference & {
   sessionId: string;
   sessionFile?: string;
   pendingControl?: "interrupt" | "stop";
-} & PaneState &
-  (Unfinished | ChildOutcome);
+  resource?: OwnedResource;
+} & (Unfinished | ChildOutcome);
 type WorkflowState = Reference & { kind: "workflow"; name: string } & (Unfinished | WorkflowOutcome);
 export type TaskState = ChildState | WorkflowState;
 type Observations = {
@@ -144,8 +144,16 @@ const replayRecord = ajv.compile<ReplayRecord>(
         sessionId: text,
         parentTaskId: Type.Optional(text),
         sessionFile: Type.Optional(Type.String()),
-        paneId: Type.Optional(text),
-        paneOpen: Type.Optional(Type.Boolean()),
+        resource: Type.Optional(
+          Type.Object(
+            {
+              kind: Type.Union([Type.Literal("pane"), Type.Literal("terminal")]),
+              id: text,
+              open: Type.Boolean(),
+            },
+            { additionalProperties: false },
+          ),
+        ),
         pendingControl: Type.Optional(Type.Union([Type.Literal("interrupt"), Type.Literal("stop")])),
         questions: Type.Optional(Type.Array(questionSchema)),
         progress: Type.Optional(Type.Array(progressSchema)),
@@ -181,10 +189,15 @@ export function parseRecord(value: unknown): ReplayRecord {
     (value.kind === "progress" && foreign(value.progress)) ||
     (value.kind === "question" && foreign(value.question)) ||
     ((value.kind === "child" || value.kind === "workflow") &&
-      (value.questions?.some(foreign) || value.progress?.some(foreign))) ||
-    (value.kind === "child" && (value.paneId === undefined) !== (value.paneOpen === undefined))
+      (value.questions?.some(foreign) || value.progress?.some(foreign)))
   )
-    throw new Error("Invalid Shepard replay record: inconsistent task or pane identity");
+    throw new Error("Invalid Shepard replay record: inconsistent task identity");
+  if (
+    Object.hasOwn(value, "paneId") ||
+    Object.hasOwn(value, "paneOpen") ||
+    (value.kind !== "child" && Object.hasOwn(value, "resource"))
+  )
+    throw new Error("Invalid Shepard replay record: inconsistent resource identity");
   if (value.kind === "workflow" && value.status === "completed") {
     try {
       jsonValue(value.result);

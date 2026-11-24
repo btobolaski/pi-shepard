@@ -10,7 +10,7 @@ import {
   type ChildMethods,
   type ParentMethods,
 } from "./bridge.ts";
-import type { PaneAdapter } from "./herdr.ts";
+import type { NativeAdapter } from "./herdr.ts";
 import {
   terminal,
   jsonValue,
@@ -24,6 +24,7 @@ import {
   type TaskState,
   type TaskRecord,
   type ChildTask,
+  type OwnedResource,
   type WorkflowTask,
   type Json,
   type RunOutcome,
@@ -34,7 +35,6 @@ import {
 type ChildResource = {
   identity: Omit<Binding, "endpoint">;
   controller: AbortController;
-  paneId?: string;
   listener?: Awaited<ReturnType<typeof listen>>;
   binding?: { channel: Channel<ChildMethods>; ready: boolean };
   candidate?: Channel<ChildMethods>;
@@ -46,6 +46,12 @@ type ChildResource = {
   releasing?: Promise<void>;
   disposal?: Promise<void>;
 };
+const closeFailureDiagnostic = (error: unknown) => "Native close unconfirmed: " + errorText(error);
+function closureNotice(resource?: OwnedResource): string {
+  return resource?.open === false
+    ? `Owned ${resource.kind} closed; process termination is not independently confirmed`
+    : "closure and process termination are unconfirmed";
+}
 function throwFailures(results: PromiseSettledResult<unknown>[]): void {
   const errors = results.flatMap((result) => (result.status === "rejected" ? [result.reason] : []));
   if (errors.length) throw new AggregateError(errors, errors.map(errorText).join("; "), { cause: errors[0] });
@@ -153,11 +159,11 @@ export class Runtime {
   private limit?: number;
   private readonly host: Host;
   private readonly catalog: Catalog;
-  private panes: PaneAdapter;
-  constructor(host: Host, catalog: Catalog, panes: PaneAdapter, history: unknown[] = []) {
+  private native: NativeAdapter;
+  constructor(host: Host, catalog: Catalog, native: NativeAdapter, history: unknown[] = []) {
     this.host = host;
     this.catalog = catalog;
-    this.panes = panes;
+    this.native = native;
     this.tasks = replay(history, host.sessionId);
     for (const task of this.tasks.values()) {
       if (task.kind === "child") {
@@ -217,6 +223,14 @@ export class Runtime {
   private visibleDetail(id: string): TaskDetail {
     this.requireVisible(id);
     const task = this.detail(id);
+    if (task.kind === "child") {
+      const pending = task.pendingControl && `Pi has not acknowledged the pending ${task.pendingControl}`;
+      const closure =
+        task.resource &&
+        (task.resource.open === false || (task.status === "stopped" && task.cause === "close")) &&
+        closureNotice(task.resource);
+      if (pending || closure) task.diagnostic = [pending, closure, task.diagnostic].filter(Boolean).join("; ");
+    }
     return { ...task, children: task.children.filter((child) => this.host.visible(child)) };
   }
   get(id: string): TaskDetail {
@@ -231,16 +245,21 @@ export class Runtime {
     task: Task,
     records: TaskRecord[] = [stateOf(task)],
     { required = false, initial = false }: { required?: boolean; initial?: boolean } = {},
-  ): void {
+  ): boolean | undefined {
     this.lifetime.signal.throwIfAborted();
     // Unconfirmed native control keeps later observations unknown, including questions.
     if (task.kind === "child" && task.pendingControl) task = { ...task, activity: "unknown" };
     const publish = () => {
-      for (const record of records)
-        if (!this.host.record(structuredClone(record), initial) && (required || initial))
+      let recorded = true;
+      for (const record of records) {
+        if (this.host.record(structuredClone(record), initial)) continue;
+        if (required || initial)
           throw new Error(
             "Shepard outcome could not be recorded: task is absent from the current branch: " + task.taskId,
           );
+        recorded = false;
+      }
+      return recorded;
     };
     // Acceptance needs its record. Owned observations/control must survive unavailable publication.
     if (required || initial) publish();
@@ -249,13 +268,13 @@ export class Runtime {
     for (const listener of this.listeners) listener();
     if (!required && !initial) {
       try {
-        publish();
+        return publish();
       } catch (error) {
-        const resource = this.live.get(task.taskId);
+        const resource = task.kind === "child" ? task.resource : undefined;
         this.host.diagnostic(
           "Shepard recording failed for task " +
             task.taskId +
-            (resource?.paneId ? ", pane " + resource.paneId : "") +
+            (resource ? ", " + resource.kind + " " + resource.id : "") +
             (task.kind === "child" ? ", session " + task.sessionId : "") +
             ": " +
             errorText(error),
@@ -263,9 +282,9 @@ export class Runtime {
       }
     }
   }
-  private update(id: string, change: (task: ChildTask) => ChildTask, record: boolean): void {
+  private update(id: string, change: (task: ChildTask) => ChildTask, record: boolean) {
     const task = change(this.child(id));
-    this.save(task, record ? [stateOf(task)] : []);
+    return this.save(task, record ? [stateOf(task)] : []);
   }
   private announce(id: string, trigger: boolean): void {
     try {
@@ -596,13 +615,14 @@ export class Runtime {
     this.retireBinding(child);
     if (!child.initialized)
       child.controller.abort(error ?? new Error("Child endpoint disconnected during initialization"));
+    const diagnostic = error ? "Shepard endpoint server error: " + errorText(error) : undefined;
     this.update(
       child.identity.taskId,
       (task) => ({
         ...task,
         connection: "disconnected",
         activity: "unknown",
-        ...(error ? { diagnostic: "Shepard endpoint server error: " + errorText(error) } : {}),
+        ...(diagnostic ? { diagnostic } : {}),
       }),
       error !== undefined,
     );
@@ -611,7 +631,7 @@ export class Runtime {
     const launch = child.launch;
     child.launch = undefined;
     if (!launch) return;
-    await this.panes.open(
+    await this.native.open(
       {
         binding: { ...child.identity, endpoint },
         agent: launch.agent,
@@ -619,47 +639,50 @@ export class Runtime {
         cwd: this.child(id).cwd,
         signal: AbortSignal.any([child.controller.signal, this.lifetime.signal]),
       },
-      (paneId) => {
-        // Claim before recording: a missing reference or failed append cannot orphan the pane.
-        child.paneId = paneId;
+      (resource) => {
+        const reference = resource.kind + " " + resource.id;
         if (this.lifetime.signal.aborted) {
           this.host.diagnostic(
             "Shepard retired task " +
               id +
-              " retains pane " +
-              paneId +
+              " retains " +
+              reference +
               ", session " +
               child.identity.sessionId +
-              "; closure and process termination are unconfirmed",
+              "; " +
+              closureNotice(resource),
           );
-          this.lifetime.signal.throwIfAborted();
+          // The adapter can still interpret the native reply, but must not publish through this owner.
+          return;
         }
-        if (!this.host.visible(id))
+        // Claim before publishing so an absent branch reference or failed append cannot orphan the resource.
+        const recorded = this.update(
+          id,
+          (task) => ({
+            ...task,
+            resource,
+            ...(terminal(task) && {
+              diagnostic:
+                "Owned " +
+                resource.kind +
+                " acquired after assignment settled" +
+                (resource.open && !(task.status === "stopped" && task.cause === "close")
+                  ? "; " + closureNotice(resource)
+                  : ""),
+            }),
+          }),
+          true,
+        );
+        if (recorded === false)
           this.host.diagnostic(
             "Shepard hidden task " +
               id +
-              " retains pane " +
-              paneId +
+              " retains " +
+              reference +
               ", session " +
               child.identity.sessionId +
               "; no facts appended to the selected branch",
           );
-        this.update(
-          id,
-          (task) => ({
-            ...task,
-            paneId,
-            paneOpen: true,
-            ...(terminal(task)
-              ? {
-                  diagnostic:
-                    "Owned pane acquired after assignment settled; closure and process termination are unconfirmed",
-                }
-              : {}),
-          }),
-          true,
-        );
-        child.controller.signal.throwIfAborted();
       },
     );
   }
@@ -667,7 +690,7 @@ export class Runtime {
     const signal = child.controller.signal;
     try {
       signal.throwIfAborted();
-      this.panes.checkParent();
+      this.native.checkParent();
       child.listener = await listen(
         (socket) => this.accept(id, child, socket),
         (error) => {
@@ -681,20 +704,27 @@ export class Runtime {
         },
       );
       signal.throwIfAborted();
+      // Let the adapter report the native result before handling assignment cancellation.
       await this.openNative(id, child, child.listener.path);
-      // Tab creation has its own bound; agent start shares one retry budget. This wait covers readiness only.
+      signal.throwIfAborted();
+      // Native launch has its own bounds. This wait covers readiness only.
       const deadline = AbortSignal.timeout(30_000);
       const readiness = AbortSignal.any([signal, deadline]);
       try {
-        await this.observe(() => (child.binding?.ready ? true : undefined), readiness, {
-          cancelled: "Shepard wait cancelled",
-        });
+        do {
+          await this.observe(() => (child.binding?.ready ? true : undefined), readiness, {
+            cancelled: "Shepard wait cancelled",
+          });
+        } while (!child.binding?.ready);
       } catch (error) {
         // observe discards abort reasons; any() retains the winner so only readiness expiry gets this diagnostic.
         if (readiness.aborted && readiness.reason === deadline.reason)
-          throw new Error("Child initialization timed out; inspect known pane/session and permission integration", {
-            cause: deadline.reason,
-          });
+          throw new Error(
+            `Child initialization timed out; inspect known ${this.child(id).resource?.kind ?? "resource"}/session and permission integration`,
+            {
+              cause: deadline.reason,
+            },
+          );
         signal.throwIfAborted();
         throw error;
       }
@@ -704,11 +734,12 @@ export class Runtime {
       const cancelled =
         (signal.aborted && error === signal.reason) ||
         (this.lifetime.signal.aborted && error === this.lifetime.signal.reason);
-      if (!cancelled && (this.lifetime.signal.aborted || terminal(this.owned(id))))
+      const task = this.child(id);
+      if (!cancelled && (this.lifetime.signal.aborted || terminal(task)))
         this.host.diagnostic(
           "Shepard native startup failed for task " +
             id +
-            (child.paneId ? ", pane " + child.paneId : "") +
+            (task.resource ? ", " + task.resource.kind + " " + task.resource.id : "") +
             ", session " +
             child.identity.sessionId +
             ": " +
@@ -717,7 +748,7 @@ export class Runtime {
       throw error;
     } finally {
       child.launch = undefined;
-      if (child.paneId === undefined) await this.release(child).catch(() => {});
+      if (!this.child(id).resource?.open) await this.release(child).catch(() => {});
     }
   }
   private async release(child: ChildResource): Promise<void> {
@@ -801,6 +832,7 @@ export class Runtime {
   }
   async control(id: string, cause: "interrupt" | "stop" | "close"): Promise<TaskDetail> {
     this.requireVisible(id);
+    if (cause === "close") return this.close(id);
     await this.controlOwned(id, cause);
     // Control ownership is not publication authority for the resulting detail.
     return this.get(id);
@@ -819,7 +851,75 @@ export class Runtime {
       await Promise.allSettled([settle(), ...task.children.map((child) => this.controlOwned(child, "stop"))]),
     );
   }
-  private async controlOwned(id: string, cause: "interrupt" | "stop" | "close"): Promise<void> {
+  private async close(id: string): Promise<TaskDetail> {
+    this.lifetime.signal.throwIfAborted();
+    const selected = this.owned(id);
+    if (selected.kind !== "child") throw new Error("Workflow supports stop, not close");
+    const { resource } = selected;
+    if (!resource && selected.status !== "queued" && selected.status !== "starting")
+      throw new Error("No owned native resource is known for " + id);
+
+    const child = this.live.get(id);
+    this.cancelQuestions(id);
+    if (child) this.cancelInitialization(child);
+    const task = this.child(id);
+    if (!terminal(task))
+      this.finish({
+        ...task,
+        status: "stopped",
+        cause: "close",
+        activity: "unknown",
+        ...(!resource &&
+          task.status === "starting" && {
+            diagnostic: "Assignment relinquished without a known resource; " + closureNotice(),
+          }),
+      });
+
+    // Retain a history-only child so navigation cannot discard a handed-off close result.
+    if (resource?.open && !this.tasks.has(id)) this.tasks.set(id, task);
+    // Join acquisition and IPC teardown even when no resource was known at request time.
+    const results = await Promise.allSettled([
+      resource?.open ? this.closeNative(id, resource) : undefined,
+      child ? this.disposeChild(child) : undefined,
+    ]);
+    const [native, cleanup] = results;
+    if (this.lifetime.signal.aborted || cleanup.status === "rejected") throwFailures(results);
+    if (native.status === "rejected") {
+      // Report this attempt's error even if another attempt has since closed the resource.
+      try {
+        this.requireVisible(id);
+      } catch (error) {
+        throwFailures([...results, { status: "rejected", reason: error }]);
+      }
+      throwFailures(results);
+    }
+    const detail = this.get(id);
+    if (this.lifetime.signal.aborted) throw new Error("Shepard runtime retired during close");
+    return detail;
+  }
+  private closeNative(id: string, resource: OwnedResource): Promise<void> {
+    const key = JSON.stringify([id, resource.kind, resource.id]);
+    const pending = this.closing.get(key);
+    if (pending) return pending;
+    const operation = (async () => {
+      try {
+        await this.native.close(resource, id);
+      } catch (error) {
+        if (!this.lifetime.signal.aborted)
+          this.update(id, (task) => ({ ...task, diagnostic: closeFailureDiagnostic(error) }), true);
+        throw error;
+      }
+      if (!this.lifetime.signal.aborted)
+        this.update(
+          id,
+          ({ diagnostic: _diagnostic, ...task }) => ({ ...task, resource: { ...resource, open: false } }),
+          true,
+        );
+    })().finally(() => this.closing.delete(key));
+    this.closing.set(key, operation);
+    return operation;
+  }
+  private async controlOwned(id: string, cause: "interrupt" | "stop"): Promise<void> {
     this.lifetime.signal.throwIfAborted();
     const selected = this.detail(id);
     if (selected.kind === "workflow") {
@@ -828,63 +928,16 @@ export class Runtime {
       return;
     }
     const child = this.live.get(id);
-    const paneId = child?.paneId ?? selected.paneId;
-    if (cause === "close" && paneId === undefined && selected.status !== "queued" && selected.status !== "starting")
-      throw new Error("No owned pane is known for " + id);
     this.cancelQuestions(id);
     const task = this.child(id);
     if (cause === "stop" && terminal(task)) return;
-    if (cause === "close") {
-      if (child) this.cancelInitialization(child);
-      const diagnostic =
-        paneId === undefined
-          ? "Assignment relinquished without a known pane; pane closure and process termination are unconfirmed"
-          : "Owned-pane close requested; process termination is not independently confirmed";
-      if (!terminal(task))
-        this.finish({
-          ...task,
-          status: "stopped",
-          cause: "close",
-          activity: "unknown",
-          ...(task.status === "queued" && paneId === undefined ? {} : { diagnostic }),
-        });
-      else this.save({ ...task, activity: "unknown", diagnostic });
-      const closing = async () => {
-        if (paneId === undefined) return;
-        let operation = this.closing.get(paneId);
-        if (!operation) {
-          operation = this.panes.close(paneId).finally(() => this.closing.delete(paneId));
-          this.closing.set(paneId, operation);
-        }
-        await operation;
-        if (!this.lifetime.signal.aborted)
-          this.update(
-            id,
-            (current) => ({
-              ...current,
-              paneId,
-              paneOpen: false,
-              diagnostic: "Owned pane closed; process termination is not independently confirmed",
-            }),
-            true,
-          );
-      };
-      // Join real operations without ordering best-effort cancellation delivery ahead of endpoint loss.
-      // A pane-less request joins acquisition/IPC teardown, never reserves a fictitious pane-close operation.
-      throwFailures(await Promise.allSettled([closing(), child ? this.disposeChild(child) : Promise.resolve()]));
-      return;
-    }
     if (task.status === "queued" || (task.status === "starting" && child && !child.dispatched)) {
       if (child) this.cancelInitialization(child);
       this.finish({ ...task, status: "stopped", cause, activity: "unknown" });
       return;
     }
-    this.save({
-      ...task,
-      pendingControl: cause,
-      activity: "unknown",
-      diagnostic: "Native abort requested, not yet confirmed",
-    });
+    const { diagnostic: _diagnostic, ...fresh } = task;
+    this.save({ ...fresh, pendingControl: cause, activity: "unknown" });
     try {
       await this.connection(id).abort({});
       // The API return does not confirm cancellation.
@@ -892,7 +945,11 @@ export class Runtime {
       if (!this.lifetime.signal.aborted) {
         const current = this.child(id);
         if (current.pendingControl)
-          this.save({ ...current, diagnostic: "Native abort unconfirmed: " + errorText(error), activity: "unknown" });
+          this.save({
+            ...current,
+            diagnostic: "Native abort request failed: " + errorText(error),
+            activity: "unknown",
+          });
       }
     }
   }

@@ -1,7 +1,7 @@
 import { setTimeout } from "node:timers/promises";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { Server } from "node:net";
 import type { TestContext } from "node:test";
 
@@ -15,9 +15,21 @@ import {
 } from "@earendil-works/pi-coding-agent";
 
 import type { Binding } from "../src/bridge.ts";
-import type { PaneAdapter } from "../src/herdr.ts";
+import type { NativeAdapter } from "../src/herdr.ts";
 import type { DelegationService, PermissionProvider } from "../src/permissions.ts";
 
+export async function mockPiPath(t: TestContext, prepend: string[] = []) {
+  const directory = await tempDir(t);
+  const pi = join(directory, "pi");
+  await writeFile(pi, "", { mode: 0o700 });
+  const previous = process.env.PATH;
+  process.env.PATH = [...prepend, directory].join(delimiter);
+  t.after(() => {
+    if (previous === undefined) delete process.env.PATH;
+    else process.env.PATH = previous;
+  });
+  return pi;
+}
 export function busyError(overrides: Record<string, unknown> = {}) {
   return Object.assign(new Error("native busy: shell still initializing"), {
     code: 1,
@@ -48,9 +60,9 @@ export function failOnceClose(t: TestContext, message: string) {
     return close.apply(this, args);
   });
 }
-export function holdStartupReturn(t: TestContext, panes: PaneAdapter, gate: Promise<void>) {
+export function holdStartupReturn(t: TestContext, panes: NativeAdapter, gate: Promise<void>) {
   const open = panes.open;
-  t.mock.method(panes, "open", async (...args: Parameters<PaneAdapter["open"]>) => {
+  t.mock.method(panes, "open", async (...args: Parameters<NativeAdapter["open"]>) => {
     await open(...args);
     await gate;
   });

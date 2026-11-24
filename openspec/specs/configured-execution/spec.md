@@ -7,6 +7,38 @@ direct delegation and workflow execution.
 
 ## Requirements
 
+### Requirement: Single core sub-agent launch
+
+For core, Shepard SHALL make one background launch bounded to 35 seconds with the same interactive Pi configuration,
+binding and required permission delegation as a TUI child. It SHALL NOT submit the assignment as a command-line task,
+retry an ambiguous launch, or treat core notifications, exit or idle as task completion. The existing readiness-only
+wait SHALL follow native startup.
+
+#### Scenario: Successful core launch
+
+- **WHEN** core starts the child
+- **THEN** Shepard claims its terminal address and waits for current exact-session bridge and permission readiness
+  before dispatching the assignment once
+
+#### Scenario: An operator template is also named pi
+
+- **WHEN** Shepard launches a core child with an operator template named `pi` available
+- **THEN** the intended Pi executable receives its startup flags as process arguments, not as first-message text
+- **AND** the assignment is absent from argv and is dispatched only through the bridge after exact-session permission
+  and bridge readiness
+
+#### Scenario: Native failure or missing address
+
+- **WHEN** core launch fails, times out or returns no usable child address
+- **THEN** startup reports failure with known references but does not dispatch, repeat launch, create a tab or close an
+  unidentified terminal
+
+#### Scenario: Retirement races with core launch
+
+- **WHEN** a core launch has already been handed off and the parent retires before it returns
+- **THEN** the bounded call is joined and any returned owned address remains available in diagnostics, without dispatch
+  or automatic close
+
 ### Requirement: Installed agent definitions
 
 The system SHALL discover agents at `~/.pi/agent/shepard/agents/<name>.json`, expanding `~` to the operator's home
@@ -151,9 +183,9 @@ second tool-call gate.
 
 #### Scenario: Permission integration cannot initialize
 
-- **WHEN** a child pane opens but permission initialization fails
+- **WHEN** a child resource opens (TUI pane or core terminal) but permission initialization fails
 - **THEN** Shepard does not submit the assigned prompt
-- **AND** the parent receives an initialization diagnostic and any known pane or session reference
+- **AND** the parent receives an initialization diagnostic and any known resource or session reference
 
 #### Scenario: Early readiness is invalidated before native startup completes
 
@@ -191,10 +223,10 @@ adversarial sandbox. Model-facing APIs SHALL provide no installation or permissi
 
 ### Requirement: Retry rejected native starts in the owned pane
 
-For direct and workflow children, Shepard SHALL retry only a structured native `agent_pane_busy` rejection while the
-assignment remains starting and uncancelled. Attempts SHALL reuse the already-owned root pane and unchanged launch
-identity/configuration. Other or unclassifiable failures SHALL NOT be retried. This SHALL NOT replay a task outcome,
-assignment, or message handoff.
+For TUI-hosted direct and workflow children, Shepard SHALL retry only a structured native `agent_pane_busy` rejection
+while the assignment remains starting and uncancelled. Attempts SHALL reuse the already-owned root pane and unchanged
+launch identity/configuration. Other or unclassifiable failures SHALL NOT be retried. This SHALL NOT replay a task
+outcome, assignment, or message handoff.
 
 #### Scenario: Shell initialization temporarily owns the foreground
 
@@ -231,7 +263,7 @@ assignment, or message handoff.
 
 ### Requirement: Shared native start budget
 
-Agent start SHALL have one 35-second command budget covering all attempts and retry delays, beginning with the first
+TUI agent start SHALL have one 35-second command budget covering all attempts and retry delays, beginning with the first
 attempt. Each subprocess attempt SHALL be bounded by the remaining budget, which SHALL NOT reset on busy errors. Tab
 creation SHALL retain its separate command bound; the existing 30-second session/bridge/permission readiness wait SHALL
 begin only after native startup succeeds.
@@ -268,9 +300,9 @@ begin only after native startup succeeds.
 
 ### Requirement: Cancel pending native start retries
 
-Cancellation or parent retirement SHALL prevent further native start attempts and release any pending retry delay. A
-command already handed off SHALL remain owned and joined under its remaining command bound, without promising its
-cancellation or Pi termination. Known pane/session references and the first terminal outcome SHALL be preserved;
+On the TUI, cancellation or parent retirement SHALL prevent further native start attempts and release any pending retry
+delay. A command already handed off SHALL remain owned and joined under its remaining command bound, without promising
+its cancellation or Pi termination. Known pane/session references and the first terminal outcome SHALL be preserved;
 explicit close SHALL remain pane-scoped.
 
 #### Scenario: Cancel during the retry delay

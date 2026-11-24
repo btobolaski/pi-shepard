@@ -8,9 +8,20 @@ import { once } from "node:events";
 import { dirname } from "node:path";
 
 import { connect, type ChildMethods } from "../src/bridge.ts";
-import { Herdr, type PaneAdapter } from "../src/herdr.ts";
-import { terminal, errorText, type TaskDetail } from "../src/types.ts";
-import { busyError, deferred, failOnceClose, holdStartupReturn, until, captureServer } from "./harness.ts";
+import { childExtension } from "../src/child.ts";
+import { Herdr, type NativeAdapter } from "../src/herdr.ts";
+import { terminal, errorText, type TaskDetail, type TaskRecord } from "../src/types.ts";
+import {
+  busyError,
+  deferred,
+  failOnceClose,
+  fakePermissions,
+  fakePi,
+  holdStartupReturn,
+  until,
+  captureServer,
+  mockPiPath,
+} from "./harness.ts";
 import { fixture, assertCompleted } from "./runtime-fixture.ts";
 
 for (const field of ["model", "cwd"])
@@ -26,9 +37,27 @@ for (const field of ["model", "cwd"])
     assert.match(task.error, /Native execution identity differs from configured launch/);
     assert.deepEqual(child.messages, []);
   });
-test("abort return and idle snapshots do not confirm preflight cancellation", async (t) => {
-  const f = await fixture(t),
-    { id, child } = await f.running();
+test("retrying interrupt after reconnect clears the old failure without confirming cancellation", async (t) => {
+  const f = await fixture(t);
+  const { id, child: original } = await f.running();
+  await original.emit("session_shutdown", { reason: "reload" });
+  await until(() => {
+    const task = f.runtime.get(id);
+    return task.kind === "child" && task.connection === "disconnected";
+  });
+  const failed = await f.runtime.control(id, "interrupt");
+  assert.match(failed.diagnostic!, /No usable child connection/);
+  assert.equal(original.abortRequests(), 0);
+
+  const binding = f.bindings.get(id)!;
+  const child = fakePi(binding);
+  childExtension(child.pi, binding, async () => f.permissions.get(id)!.provider);
+  f.children.set(id, child);
+  await child.emit("session_start");
+  await until(() => {
+    const task = f.runtime.get(id);
+    return task.kind === "child" && task.connection === "connected";
+  });
   const task = await f.runtime.control(id, "interrupt");
   assert.equal(child.abortRequests(), 1);
   assert.equal(child.ctx.isIdle(), true);
@@ -37,10 +66,13 @@ test("abort return and idle snapshots do not confirm preflight cancellation", as
   assert.equal(task.activity, "unknown");
   await child.idle();
   await child.tool("shepard_progress", { message: "still unconfirmed" });
-  const after = f.runtime.get(id);
-  assert.ok(after.kind === "child" && after.pendingControl === "interrupt");
-  assert.equal(after.activity, "unknown");
-  assert.equal(after.status, "running");
+  for (const after of [f.runtime.get(id), f.restore().get(id)]) {
+    assert.ok(after.kind === "child" && after.pendingControl === "interrupt");
+    assert.equal(after.activity, "unknown");
+    assert.equal(after.status, "running");
+    assert.match(after.diagnostic!, /Pi has not acknowledged.*interrupt/);
+    assert.doesNotMatch(after.diagnostic!, /No usable child connection/);
+  }
 });
 test("interrupt controls a retained completed session without replacing its outcome", async (t) => {
   const f = await fixture(t),
@@ -70,7 +102,7 @@ test("completion preserves unconfirmed control until a late observed abort", asy
   const pending = f.runtime.get(id);
   assert.ok(pending.kind === "child" && pending.pendingControl === "interrupt");
   assert.equal(pending.activity, "unknown");
-  assert.match(pending.diagnostic ?? "", /Native abort requested/);
+  assert.match(pending.diagnostic ?? "", /Pi has not acknowledged/);
   assertCompleted(f.runtime, id, "racing response");
   await child.emit("agent_settled", { aborted: true });
   await until(() => f.runtime.get(id).activity === "idle");
@@ -143,8 +175,7 @@ test("completed outcomes remain immutable while the TUI stays usable", async (t)
   assertCompleted(f.runtime, id, "original response");
   const closed = await f.runtime.control(id, "close");
   assert.ok(closed.kind === "child");
-  assert.equal(closed.paneId, "pane-" + id);
-  assert.equal(closed.paneOpen, false);
+  assert.deepEqual(closed.resource, { kind: "pane", id: "pane-" + id, open: false });
   assert.equal(closed.connection, "disconnected");
   assert.equal(f.runtime["live"].has(id), false);
   const inspected = f.runtime.get(id),
@@ -155,36 +186,40 @@ test("completed outcomes remain immutable while the TUI stays usable", async (t)
   assert.ok(waited.kind === "child" && waited.connection === "disconnected");
   assert.throws(() => f.runtime.connection(id));
   assert.match(closed.diagnostic ?? "", /^Owned pane closed;/);
+  const replayed = f.restore().get(id);
+  assert.ok(replayed.kind === "child");
+  assert.deepEqual(replayed.resource, closed.resource);
   assert.equal(f.runtime.get(id).status, "completed");
   assert.equal(f.closed.length, 1);
 });
-test("missing parent workspace is reported before bridge allocation", async (t) => {
-  const f = await fixture(t);
-  const command = t.mock.fn(async () => ({}));
-  const herdr = new Herdr(command, { env: "1", pane: "parent:p1" });
-  t.mock.method(f.panes, "checkParent", herdr.checkParent.bind(herdr));
-  const open = t.mock.method(f.panes, "open", herdr.open.bind(herdr));
-  const allocate = t.mock.method(fs, "mkdtemp", async () => {
-    throw new Error("bridge directory unavailable");
-  });
-  syncBuiltinESMExports();
-  try {
-    const id = await f.runtime.start("test", "never"),
-      task = await f.settled(id);
-    assert.ok(task.kind === "child" && task.status === "failed");
-    assert.match(task.error, /HERDR_WORKSPACE_ID/);
-    assert.equal(allocate.mock.callCount(), 0);
-    assert.equal(open.mock.callCount(), 0);
-    assert.equal(command.mock.callCount(), 0);
-  } finally {
-    allocate.mock.restore();
+for (const caller of [{}, { env: "1", pane: "parent:p1" }])
+  test("invalid parent is reported before bridge allocation: " + JSON.stringify(caller), async (t) => {
+    const f = await fixture(t);
+    const command = t.mock.fn(async () => ({}));
+    const herdr = new Herdr(command, caller);
+    t.mock.method(f.panes, "checkParent", herdr.checkParent.bind(herdr));
+    const open = t.mock.method(f.panes, "open", herdr.open.bind(herdr));
+    const allocate = t.mock.method(fs, "mkdtemp", async () => {
+      throw new Error("bridge directory unavailable");
+    });
     syncBuiltinESMExports();
-  }
-});
+    try {
+      const id = await f.runtime.start("test", "never"),
+        task = await f.settled(id);
+      assert.ok(task.kind === "child" && task.status === "failed");
+      assert.match(task.error, /HC_TERMINAL_ID.*HERDR_WORKSPACE_ID/);
+      assert.equal(allocate.mock.callCount(), 0);
+      assert.equal(open.mock.callCount(), 0);
+      assert.equal(command.mock.callCount(), 0);
+    } finally {
+      allocate.mock.restore();
+      syncBuiltinESMExports();
+    }
+  });
 test("startup failure before acquiring a pane releases the endpoint directory", async (t) => {
   const f = await fixture(t);
   let directory = "";
-  t.mock.method(f.panes, "open", async (input: Parameters<PaneAdapter["open"]>[0]) => {
+  t.mock.method(f.panes, "open", async (input: Parameters<NativeAdapter["open"]>[0]) => {
     directory = dirname(input.binding.endpoint);
     assert.ok((await stat(directory)).isDirectory());
     throw new Error("Herdr refused before pane acquisition");
@@ -192,7 +227,7 @@ test("startup failure before acquiring a pane releases the endpoint directory", 
   const id = await f.runtime.start("test", "never"),
     task = await f.settled(id);
   assert.equal(task.status, "failed");
-  assert.ok(!("paneId" in task) && !("paneOpen" in task));
+  assert.ok(!("resource" in task));
   assert.notEqual(directory, "");
   await assert.rejects(stat(directory), { code: "ENOENT" });
   assert.equal(f.runtime["live"].has(id), true);
@@ -224,7 +259,7 @@ test("failed initialization retains known execution references", async (t) => {
     id = await f.runtime.start("test", "never"),
     task = await f.settled(id);
   assert.equal(task.status, "failed");
-  assert.ok(task.kind === "child" && task.paneId && task.sessionId);
+  assert.ok(task.kind === "child" && task.resource?.kind === "pane" && task.sessionId);
   assert.equal(f.children.size, 0);
 });
 test("stop before startup never dispatches an assignment", async (t) => {
@@ -261,7 +296,7 @@ test("close relinquishes a queued child without creating a pane", async (t) => {
   assert.equal(f.runtime.get(queued).status, "queued");
   const task = await f.runtime.control(queued, "close");
   assert.ok(task.kind === "child" && task.status === "stopped" && task.cause === "close");
-  for (const field of ["paneId", "paneOpen", "diagnostic"]) assert.equal(field in task, false, field);
+  for (const field of ["resource", "diagnostic"]) assert.equal(field in task, false, field);
   await f.complete(id);
   assert.equal(f.children.size, 1);
   assert.deepEqual(f.closed, []);
@@ -330,8 +365,10 @@ async function restored(t: test.TestContext) {
   };
   await f.runtime.dispose();
   assert.ok(old.kind === "child");
+  const record = f.history.findLast((entry) => entry.kind === "child" && entry.taskId === active.id);
+  assert.ok(record?.kind === "child");
   f.history.push({
-    ...old,
+    ...record,
     taskId: "other-parent-task",
     parentSessionId: "other-parent",
   });
@@ -341,7 +378,7 @@ async function restored(t: test.TestContext) {
     active,
     old,
     workflow,
-    runtime: f.restore([...f.history, { ...old, parentTaskId: "workflow" }, workflow]),
+    runtime: f.restore([...f.history, { ...record, parentTaskId: "workflow" }, workflow]),
   };
 }
 test("history reconstructs facts without replaying lost coordinators", async (t) => {
@@ -365,7 +402,7 @@ test("disconnected work occupies admission until explicitly relinquished", async
   await runtime.control(active.id, "interrupt");
   const task = runtime.get(active.id);
   assert.ok(task.kind === "child" && task.pendingControl === "interrupt" && task.status === "running");
-  assert.match(task.diagnostic ?? "", /^Native abort unconfirmed:/);
+  assert.match(task.diagnostic ?? "", /Pi has not acknowledged/);
   const queued = await runtime.start("test", "new work");
   assert.equal(runtime.get(queued).status, "queued");
   assert.equal(f.children.size, 2);
@@ -459,13 +496,163 @@ test("close relinquishes a task before a racing native exit", async (t) => {
 test("failed pane close preserves stopped outcome and termination uncertainty", async (t) => {
   const f = await fixture(t),
     { id } = await f.running();
-  t.mock.method(f.panes, "close", async () => {
+  const close = t.mock.method(f.panes, "close", async () => {
     throw new Error("Herdr close unconfirmed");
   });
+  let joined: Promise<TaskDetail> | undefined;
+  const record = f.host.record;
+  t.mock.method(f.host, "record", (entry: TaskRecord, initial: boolean) => {
+    if (!joined && entry.kind === "child" && entry.diagnostic?.startsWith("Native close unconfirmed:")) {
+      joined = f.runtime.control(id, "close");
+      void joined.catch(() => {});
+    }
+    return record(entry, initial);
+  });
   await assert.rejects(f.runtime.control(id, "close"), /Herdr close unconfirmed/);
+  assert.ok(joined);
+  await assert.rejects(joined, /Herdr close unconfirmed/);
   const task = f.runtime.get(id);
-  assert.ok(task.kind === "child" && task.status === "stopped" && task.cause === "close" && task.paneOpen === true);
-  assert.match(task.diagnostic!, /not independently confirmed/);
+  assert.ok(task.kind === "child" && task.status === "stopped" && task.cause === "close" && task.resource?.open);
+  assert.match(task.diagnostic!, /Native close unconfirmed: Herdr close unconfirmed/);
+  assert.equal(close.mock.callCount(), 1);
+});
+test("an interrupt during IPC cleanup cannot replace the close caller's failure", async (t) => {
+  const cleanup = deferred(t);
+  const f = await fixture(t),
+    { id } = await f.running();
+  const listener = f.runtime["live"].get(id)!.listener!;
+  const dispose = listener.dispose;
+  const held = t.mock.method(listener, "dispose", async () => {
+    await cleanup.gate;
+    await dispose();
+  });
+  t.mock.method(f.panes, "close", async () => {
+    throw new Error("pane close failed");
+  });
+  const closing = f.runtime.control(id, "close");
+  void closing.catch(() => {});
+  try {
+    await until(() => held.mock.callCount() === 1 && !!f.runtime.get(id).diagnostic?.includes("pane close failed"));
+    const interrupted = await f.runtime.control(id, "interrupt");
+    assert.match(interrupted.diagnostic!, /Pi has not acknowledged/);
+  } finally {
+    cleanup.release();
+  }
+  await assert.rejects(closing, /pane close failed/);
+  const current = f.runtime.get(id);
+  assert.ok(current.kind === "child" && current.resource?.open);
+  assert.match(current.diagnostic!, /Pi has not acknowledged/);
+});
+for (const failCleanup of [false, true])
+  test("native retry preserves each caller's result and confirmed closure, failCleanup=" + failCleanup, async (t) => {
+    const cleanup = deferred(t);
+    const f = await fixture(t),
+      { id } = await f.running();
+    const listener = f.runtime["live"].get(id)!.listener!;
+    const disposeListener = listener.dispose;
+    const cleanupError = new Error("IPC cleanup failed");
+    const held = t.mock.method(listener, "dispose", async () => {
+      await cleanup.gate;
+      await disposeListener();
+      if (failCleanup) throw cleanupError;
+    });
+    if (failCleanup) {
+      const disposeRuntime = f.runtime.dispose.bind(f.runtime);
+      t.mock.method(f.runtime, "dispose", () => disposeRuntime().catch(() => {}));
+    }
+    const failure = new Error("first native close failed");
+    let attempts = 0;
+    const close = t.mock.method(f.panes, "close", async () => {
+      if (++attempts === 1) throw failure;
+    });
+    let firstSettled = false;
+    const first = f.runtime.control(id, "close").finally(() => {
+      firstSettled = true;
+    });
+    void first.catch(() => {});
+    let retry: Promise<TaskDetail>;
+    try {
+      await until(() => held.mock.callCount() === 1 && !!f.runtime.get(id).diagnostic?.includes(failure.message));
+      retry = f.runtime.control(id, "close");
+      void retry.catch(() => {});
+      await until(() => {
+        const current = f.runtime.get(id);
+        return current.kind === "child" && current.resource?.open === false;
+      });
+      assert.equal(firstSettled, false);
+      assert.equal(close.mock.callCount(), 2);
+    } finally {
+      cleanup.release();
+    }
+    await assert.rejects(first, (error: unknown) => {
+      assert.ok(error instanceof AggregateError && error.cause === failure);
+      assert.deepEqual(error.errors, failCleanup ? [failure, cleanupError] : [failure]);
+      return true;
+    });
+    if (failCleanup)
+      await assert.rejects(retry, (error: unknown) => {
+        assert.ok(error instanceof AggregateError && error.cause === cleanupError);
+        assert.deepEqual(error.errors, [cleanupError]);
+        return true;
+      });
+    else assert.deepEqual(await retry, f.runtime.get(id));
+    const closed = f.runtime.get(id);
+    assert.ok(closed.kind === "child" && closed.status === "stopped" && closed.cause === "close");
+    assert.deepEqual(closed.resource, { kind: "pane", id: "pane-" + id, open: false });
+    if (failCleanup) await assert.rejects(f.runtime.control(id, "close"), /IPC cleanup failed/);
+    assert.equal(close.mock.callCount(), 2);
+  });
+for (const fail of [false, true])
+  test("close retains pending abort after permission replacement fails, fail=" + fail, async (t) => {
+    const f = await fixture(t),
+      { id, child } = await f.running();
+    await f.complete(id, "keep me");
+    await f.runtime.control(id, "interrupt");
+    const replacement = fakePermissions(f.bindings.get(id)!);
+    t.mock.method(replacement.service, "connectDelegation", async () => {
+      throw new Error("replacement permission failed");
+    });
+    t.mock.method(f.permissions.get(id)!.provider, "getPermissionsService", () => replacement.service);
+    child.pi.events.emit("permissions:ready", {});
+    await until(() => f.runtime.get(id).diagnostic?.includes("replacement permission failed") === true);
+    t.mock.method(f.panes, "close", async () => {
+      if (fail) throw new Error("pane close failed");
+    });
+    const close = f.runtime.control(id, "close");
+    if (fail) await assert.rejects(close, /pane close failed/);
+    else assert.deepEqual(await close, f.runtime.get(id));
+    for (const task of [f.runtime.get(id), f.restore().get(id)]) {
+      assert.ok(task.kind === "child" && task.status === "completed");
+      assert.equal(task.response, "keep me");
+      assert.equal(task.pendingControl, "interrupt");
+      assert.equal(task.activity, "unknown");
+      assert.match(task.diagnostic!, /Pi has not acknowledged.*interrupt/);
+      assert.deepEqual(task.resource, { kind: "pane", id: "pane-" + id, open: fail });
+    }
+  });
+
+test("hidden close result preserves the native cause without returning hidden detail", async (t) => {
+  const held = deferred(t);
+  const f = await fixture(t),
+    { id } = await f.running();
+  const failure = new Error("native close failed");
+  const close = t.mock.method(f.panes, "close", async () => {
+    await held.gate;
+    throw failure;
+  });
+  const closing = f.runtime.control(id, "close");
+  void closing.catch(() => {});
+  await until(() => close.mock.callCount() === 1);
+  t.mock.method(f.host, "visible", () => false);
+  const count = f.history.length;
+  held.release();
+  await assert.rejects(closing, (error: unknown) => {
+    assert.ok(error instanceof AggregateError);
+    assert.equal(error.cause, failure);
+    assert.match(error.message, /native close failed; .*absent from the current branch/);
+    return true;
+  });
+  assert.equal(f.history.length, count);
 });
 test("native history appends noncumulative data and excludes activity", async (t) => {
   const f = await fixture(t),
@@ -570,7 +757,7 @@ for (const candidate of ["silent", "disconnected"])
 test("direct and workflow busy starts share admission but have independent panes, budgets and readiness waits", async (t) => {
   const f = await fixture(t, { limit: 1 }),
     open = f.panes.open,
-    inputs = new Map<string, Parameters<PaneAdapter["open"]>[0]>(),
+    inputs = new Map<string, Parameters<NativeAdapter["open"]>[0]>(),
     startup = new Map<string, ReturnType<typeof deferred>>(),
     attempts = new Map<string, number[]>(),
     commands: string[][] = [],
@@ -600,14 +787,18 @@ test("direct and workflow busy starts share admission but have independent panes
     },
     { env: "1", pane: "parent:p1", workspace: "parent-workspace" },
   );
-  t.mock.method(f.panes, "open", (input: Parameters<PaneAdapter["open"]>[0], owned: (id: string) => void) => {
-    inputs.set("busy-" + input.binding.taskId, input);
-    startup.set(input.binding.taskId, deferred(t));
-    return herdr.open(input, (pane) => {
-      claims.push(pane);
-      owned(pane);
-    });
-  });
+  t.mock.method(
+    f.panes,
+    "open",
+    (input: Parameters<NativeAdapter["open"]>[0], owned: Parameters<NativeAdapter["open"]>[1]) => {
+      inputs.set("busy-" + input.binding.taskId, input);
+      startup.set(input.binding.taskId, deferred(t));
+      return herdr.open(input, (pane) => {
+        claims.push(pane.id);
+        owned(pane);
+      });
+    },
+  );
   const direct = await f.runtime.start("test", "direct busy assignment");
   const { id: workflow } = await f.workflow(
     'export default async ctx=>{const child=await ctx.run("one",{agent:"test",prompt:"workflow busy assignment"});return {response:child.response};};',
@@ -655,6 +846,473 @@ test("direct and workflow busy starts share admission but have independent panes
   );
   assert.deepEqual(f.closed, []);
 });
+// Exercise the real adapter/Runtime boundary while controlling core's replies and the Pi bridge.
+async function coreRuntime(t: test.TestContext, options: Parameters<typeof fixture>[1] = {}) {
+  await mockPiPath(t);
+  const runs = new Map<
+    string,
+    {
+      address: string;
+      release: () => void;
+      result: { state: string; reason: string | null };
+    }
+  >();
+  t.after(() => {
+    for (const run of runs.values()) run.release();
+  });
+  const f = await fixture(t, options);
+  const connectPi = f.panes.open;
+  const inputs = new Map<string, Parameters<NativeAdapter["open"]>[0]>();
+  const tui = t.mock.fn(async () => assert.fail("core never invokes the TUI launcher"));
+  const core = t.mock.fn(async (_program: string, _args: string[], input: string) => {
+    const { method, params } = JSON.parse(input);
+    assert.equal(method, "terminal.run");
+    const { taskId } = JSON.parse(params.env.SHEPARD_BINDING);
+    assert.equal(params.labels["shepard.task"], taskId);
+    const { gate, release } = deferred(t);
+    const run = { address: "t" + (7 + runs.size), release, result: { state: "live", reason: null } };
+    runs.set(taskId, run);
+    await connectPi(inputs.get(taskId)!, () => {}); // Early child connection, after native handoff.
+    await gate;
+    return JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      result: {
+        address: run.address,
+        parent: params.parent,
+        labels: params.labels,
+        ...run.result,
+      },
+    });
+  });
+  const herdr = new Herdr(tui, { terminal: "t1" }, core);
+  t.mock.method(f.panes, "checkParent", herdr.checkParent.bind(herdr));
+  t.mock.method(f.panes, "open", (...[input, owned]: Parameters<NativeAdapter["open"]>) => {
+    inputs.set(input.binding.taskId, input);
+    return herdr.open(input, owned);
+  });
+  t.after(() => assert.equal(tui.mock.callCount(), 0));
+  return { ...f, runs, core };
+}
+
+async function dispatchedCoreChild(f: Awaited<ReturnType<typeof coreRuntime>>) {
+  const id = await f.runtime.start("test", "core assignment");
+  await until(() => f.runs.has(id));
+  f.runs.get(id)!.release();
+  return f.running(id);
+}
+
+function coreHistory(taskId: string, address = "t7") {
+  return {
+    kind: "child",
+    taskId,
+    parentSessionId: "parent",
+    agent: "test",
+    model: "p/m",
+    cwd: process.cwd(),
+    sessionId: "native-history",
+    resource: { kind: "terminal", id: address, open: true },
+  } as const satisfies Partial<TaskRecord>;
+}
+
+test("core direct and queued workflow children dispatch once after native startup and current readiness", async (t) => {
+  const f = await coreRuntime(t, { limit: 1, permissionDelay: true });
+  const direct = await f.runtime.start("test", "direct core assignment");
+  const { id: workflow } = await f.workflow(
+    'export default async ctx=>{const child=await ctx.run("one",{agent:"test",prompt:"workflow core assignment"});return {response:child.response};};',
+  );
+  await until(
+    () => f.runtime.get(workflow).children.length === 1 && f.runs.has(direct) && f.releasePermission.has(direct),
+  );
+  const nested = f.runtime.get(workflow).children[0];
+  assert.equal(f.runtime.get(nested).status, "queued");
+  assert.equal(f.runs.size, 1);
+  f.releasePermission.get(direct)!();
+  await until(() => f.runtime["live"].get(direct)?.binding?.ready === true);
+  assert.deepEqual(f.children.get(direct)!.messages, []);
+  f.runs.get(direct)!.release();
+  const child = (await f.running(direct)).child;
+  assert.deepEqual(child.messages, ["direct core assignment"]);
+  await child.idle();
+  assert.equal(f.runtime.get(direct).status, "running");
+  await f.complete(direct);
+  await until(() => f.runs.has(nested) && f.releasePermission.has(nested));
+  f.runs.get(nested)!.release();
+  await until(() => "resource" in f.runtime.get(nested));
+  assert.deepEqual(f.children.get(nested)!.messages, []);
+  f.releasePermission.get(nested)!();
+  await f.running(nested);
+  await f.complete(nested, "workflow response");
+  const result = await f.settled(workflow);
+  assert.ok(result.kind === "workflow" && result.status === "completed");
+  assert.deepEqual(result.result, { response: "workflow response" });
+  await assert.rejects(f.runtime.control(workflow, "close"), /Workflow supports stop, not close/);
+  assert.deepEqual(child.messages, ["direct core assignment"]);
+  assert.deepEqual(f.children.get(nested)!.messages, ["workflow core assignment"]);
+  for (const [id, address] of [
+    [direct, "t7"],
+    [nested, "t8"],
+  ]) {
+    const task = f.runtime.get(id);
+    assert.ok(task.kind === "child");
+    assert.deepEqual(task.resource, { kind: "terminal", id: address, open: true });
+  }
+  assert.equal(f.core.mock.callCount(), 2);
+  assert.deepEqual(f.closed, []);
+});
+
+test("core history replays the tagged resource without rewriting records or projecting pane fields", async (t) => {
+  const f = await coreRuntime(t);
+  const { id } = await dispatchedCoreChild(f);
+  assert.ok(!("resource" in f.history[0]));
+  assert.ok(f.history.every((entry) => !("paneId" in entry) && !("paneOpen" in entry)));
+  const before = structuredClone(f.history);
+  const task = f.restore().get(id);
+  assert.deepEqual(f.history, before);
+  assert.ok(task.kind === "child" && !("paneId" in task) && !("paneOpen" in task));
+  assert.deepEqual(task.resource, { kind: "terminal", id: "t7", open: true });
+});
+
+test("core launch waits again when a ready bridge is replaced after observation resolves", async (t) => {
+  const f = await coreRuntime(t);
+  const id = await f.runtime.start("test", "only the replacement can receive this");
+  await until(() => f.runtime["live"].get(id)?.binding?.ready === true);
+  const original = f.children.get(id)!;
+  const binding = f.bindings.get(id)!;
+  const assign = t.mock.fn(() => ({}));
+  const connectReplacement = () =>
+    connect(
+      binding,
+      {
+        assign,
+        guidance: () => ({}),
+        reply: () => ({}),
+        cancelQuestion: () => ({}),
+        abort: () => ({}),
+      },
+      new AbortController().signal,
+    );
+  let replacement: Awaited<ReturnType<typeof connect>> | undefined;
+  const observe = f.runtime["observe"].bind(f.runtime);
+  let observations = 0;
+  t.mock.method(
+    f.runtime as unknown as { observe: typeof observe },
+    "observe",
+    async (...args: Parameters<typeof observe>) => {
+      const observed = observe(...args);
+      if (++observations !== 1) return observed;
+      const ready = await observed;
+      assert.equal(ready, true);
+      // Replace the acknowledged bridge after the real observation resolves but before launch resumes.
+      replacement = await connectReplacement();
+      t.after(() => replacement?.dispose());
+      return ready;
+    },
+  );
+  f.runs.get(id)!.release();
+  await until(() => observations === 2);
+  assert.ok(replacement);
+  assert.equal(f.runtime.get(id).status, "starting");
+  assert.deepEqual(original.messages, []);
+  assert.equal(assign.mock.callCount(), 0);
+  await replacement.rpc.ready({ model: binding.model, cwd: f.host.cwd, sessionFile: "/native/reloaded.jsonl" });
+  await f.running(id);
+  assert.deepEqual(
+    assign.mock.calls.map((call) => call.arguments),
+    [[{ prompt: "only the replacement can receive this" }]],
+  );
+  assert.deepEqual(original.messages, []);
+});
+
+for (const mode of [
+  "finished",
+  "pending",
+  "contradictory",
+  "permission failure",
+  "close",
+  "stop then finished",
+  "stop, interrupt, then close",
+  "retire pending",
+  "retire malformed",
+] as const)
+  test("core native startup preserves verified ownership and never dispatches on " + mode, async (t) => {
+    const f = await coreRuntime(t, { permissionFailure: mode === "permission failure" });
+    const id = await f.runtime.start("test", "never");
+    await until(() => f.runs.has(id) && f.children.has(id));
+    const run = f.runs.get(id)!;
+    let stopping: Promise<unknown> | undefined;
+    const retired = mode === "retire pending" || mode === "retire malformed";
+    const finished = mode === "finished" || mode === "stop then finished";
+    if (finished || mode === "pending" || mode === "contradictory") {
+      run.result = {
+        state: mode === "contradictory" ? "live" : "finished",
+        reason: mode === "pending" ? "spawn_pending" : "exited",
+      };
+      await until(() => f.runtime["live"].get(id)?.binding?.ready === true);
+      if (mode === "stop then finished") await f.runtime.control(id, "stop");
+    } else if (mode === "stop, interrupt, then close") {
+      await until(() => f.runtime["live"].get(id)?.binding?.ready === true);
+      const stopped = await f.runtime.control(id, "stop");
+      assert.ok(stopped.status === "stopped" && stopped.cause === "stop");
+      const pending = await f.runtime.control(id, "interrupt");
+      assert.ok(pending.kind === "child" && pending.pendingControl === "interrupt" && !pending.resource);
+      assert.equal(f.children.get(id)!.abortRequests(), 1);
+    } else if (mode === "permission failure") {
+      const failed = await f.settled(id);
+      assert.ok(failed.status === "failed" && /permission initialization failed/.test(failed.error));
+    } else {
+      let settled = false;
+      stopping = (mode === "close" ? f.runtime.control(id, "close") : f.runtime.dispose()).then(() => {
+        settled = true;
+      });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(settled, false, "joins the handed-off core launch");
+      assert.ok(!("resource" in f.runtime.get(id)));
+    }
+    if (retired)
+      run.result =
+        mode === "retire pending"
+          ? { state: "finished", reason: "spawn_pending" }
+          : { state: "malformed", reason: null };
+    const beforeReply = f.history.length;
+    run.release();
+    await stopping;
+    if (retired) {
+      assert.ok(f.diagnostics.some((diagnostic) => diagnostic.includes(id) && diagnostic.includes("terminal t7")));
+      assert.ok(
+        f.diagnostics.some(
+          (diagnostic) =>
+            diagnostic.includes(id) &&
+            (mode === "retire pending" ? /spawn is pending/ : /malformed terminal state/).test(diagnostic),
+        ),
+      );
+      assert.ok(!("resource" in f.runtime.get(id)));
+      assert.equal(f.history.length, beforeReply);
+    } else {
+      await until(() => terminal(f.runtime.get(id)) && "resource" in f.runtime.get(id));
+      const task = f.runtime.get(id);
+      assert.ok(task.kind === "child");
+      const stopped = mode === "close" || mode === "stop then finished" || mode === "stop, interrupt, then close";
+      assert.equal(task.status, stopped ? "stopped" : "failed");
+      assert.deepEqual(task.resource, { kind: "terminal", id: "t7", open: !finished });
+      if (mode === "stop then finished") {
+        assert.ok(task.status === "stopped" && task.cause === "stop");
+        assert.match(task.diagnostic!, /process termination is not independently confirmed/);
+        assert.doesNotMatch(task.diagnostic!, /closure.*unconfirmed/);
+        await f.runtime["live"].get(id)!.launching?.catch(() => {});
+      }
+      if (mode === "stop, interrupt, then close") {
+        await f.runtime.control(id, "close");
+        for (const closed of [f.runtime.get(id), f.restore().get(id)]) {
+          assert.ok(closed.kind === "child" && closed.status === "stopped" && closed.cause === "stop");
+          assert.equal(closed.pendingControl, "interrupt");
+          assert.equal(closed.activity, "unknown");
+          assert.deepEqual(closed.resource, { kind: "terminal", id: "t7", open: false });
+          assert.match(closed.diagnostic!, /Pi has not acknowledged.*interrupt/);
+          assert.match(closed.diagnostic!, /process termination is not independently confirmed/);
+          assert.doesNotMatch(closed.diagnostic!, /closure.*unconfirmed/);
+        }
+      }
+      if (finished) {
+        assert.equal(task.connection, "disconnected");
+        assert.equal(f.runtime["live"].get(id)?.listener, undefined);
+      }
+      if (mode === "pending") {
+        assert.match(task.status === "failed" ? task.error : "", /spawn is pending/);
+        assert.ok(f.runtime["live"].get(id)?.listener, "pending is not confirmed closed");
+      }
+      if (mode === "contradictory") assert.ok(task.status === "failed" && /malformed terminal state/.test(task.error));
+    }
+    assert.deepEqual(f.children.get(id)!.messages, []);
+    assert.equal(f.core.mock.callCount(), 1);
+    assert.deepEqual(f.closed, mode === "stop, interrupt, then close" ? ["t7"] : []);
+  });
+
+test("core acquisition uses the publication result without rechecking branch visibility", async (t) => {
+  const f = await coreRuntime(t);
+  const record = f.host.record,
+    visible = f.host.visible;
+  let acquired = false;
+  t.mock.method(f.host, "record", (entry: TaskRecord, initial: boolean) => {
+    const published = record(entry, initial);
+    if (published && entry.kind === "child" && entry.resource) {
+      acquired = true;
+      // Only fail a second synchronous branch lookup in the acquisition callback.
+      queueMicrotask(() => {
+        acquired = false;
+      });
+    }
+    return published;
+  });
+  t.mock.method(f.host, "visible", (id: string) => {
+    if (acquired) throw new Error("redundant visibility lookup after acquisition");
+    return visible(id);
+  });
+  const { child } = await dispatchedCoreChild(f);
+  assert.deepEqual(child.messages, ["core assignment"]);
+});
+
+test("core reports pending spawn after accepted completion without dispatching", async (t) => {
+  const f = await coreRuntime(t);
+  const id = await f.runtime.start("test", "never assigned");
+  await until(() => f.runtime["live"].get(id)?.binding?.ready === true);
+  const child = f.children.get(id)!;
+  await child.tool("shepard_complete", { response: "accepted" });
+  const run = f.runs.get(id)!;
+  run.result = { state: "finished", reason: "spawn_pending" };
+  run.release();
+  await until(() =>
+    f.diagnostics.some((message) => message.includes(id) && /terminal t7.*spawn is pending/.test(message)),
+  );
+  const task = f.runtime.get(id);
+  assert.ok(task.kind === "child" && task.status === "completed");
+  assert.equal(task.response, "accepted");
+  assert.deepEqual(task.resource, { kind: "terminal", id: "t7", open: true });
+  assert.deepEqual(child.messages, []);
+  assert.deepEqual(f.closed, []);
+});
+
+test("core close coalesces the same task but not recovered tasks on another core with the same address", async (t) => {
+  const kill = deferred(t);
+  const f = await coreRuntime(t);
+  const old = { ...coreHistory("from-core-a"), status: "running" } as const;
+  f.history.push(old);
+  const { id, child } = await dispatchedCoreChild(f);
+  await f.runtime.control(id, "interrupt");
+  await f.runtime.control(id, "stop");
+  assert.equal(child.abortRequests(), 2, "stop and interrupt remain Pi operations");
+  const meta = { address: "t7", state: "live", labels: { "shepard.task": id } };
+  const methods: string[] = [];
+  const herdr = new Herdr(undefined, { terminal: "t1" }, async (_program, _args, input) => {
+    const { method, params } = JSON.parse(input);
+    assert.deepEqual(params, { terminal: "t7" });
+    methods.push(method);
+    if (method === "terminal.kill") await kill.gate;
+    return JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      result: { ...meta, state: method === "terminal.kill" ? "finished" : "live" },
+    });
+  });
+  t.mock.method(f.panes, "close", herdr.close.bind(herdr));
+  const concurrent = Promise.all([
+    f.runtime.control(id, "close"),
+    f.runtime.control(id, "close"),
+    assert.rejects(f.runtime.control(old.taskId, "close"), /ownership unconfirmed/),
+  ]);
+  kill.release();
+  const [fromB, same] = await concurrent;
+  assert.deepEqual(await f.runtime.control(id, "close"), fromB);
+  const replayed = f.restore().get(id);
+  assert.ok(replayed.kind === "child");
+  assert.deepEqual(replayed.resource, { kind: "terminal", id: "t7", open: false });
+  assert.deepEqual(methods, ["terminal.get", "terminal.get", "terminal.kill"]);
+  const fromA = f.runtime.get(old.taskId);
+  assert.ok(fromA.kind === "child" && fromA.status === "stopped");
+  assert.deepEqual(fromA.resource, old.resource);
+  assert.match(fromA.diagnostic!, /ownership unconfirmed/);
+  assert.ok(
+    !f.history.some(
+      (record) => record.taskId === old.taskId && record.kind === "child" && record.resource?.open === false,
+    ),
+  );
+  for (const closed of [fromB, same]) {
+    assert.ok(closed.kind === "child" && closed.status === "stopped" && closed.cause === "close");
+    assert.deepEqual(closed.resource, { kind: "terminal", id: "t7", open: false });
+  }
+  assert.equal(
+    f.history.filter((record) => record.taskId === id && record.kind === "child" && record.resource?.open === false)
+      .length,
+    1,
+  );
+});
+
+for (const fail of [false, true])
+  test("recovered close retains its result across branch navigation, fail=" + fail, async (t) => {
+    const held = deferred(t),
+      f = await fixture(t);
+    const id = "history-only";
+    const record = { ...coreHistory(id), status: "completed", response: "keep me" } as const;
+    f.history.push(record);
+    const failure = new Error("native close failed");
+    const close = t.mock.method(f.panes, "close", async () => {
+      await held.gate;
+      if (fail) throw failure;
+    });
+    const closing = f.runtime.control(id, "close");
+    void closing.catch(() => {});
+    await until(() => close.mock.callCount() === 1);
+    f.history.pop(); // Switch to a branch without the recovered child's reference.
+    held.release();
+    await assert.rejects(closing, (error: unknown) => {
+      assert.match(errorText(error), /absent from the current branch/);
+      if (fail) {
+        assert.ok(error instanceof AggregateError);
+        assert.equal(error.cause, failure);
+      }
+      return true;
+    });
+    assert.equal(f.history.length, 0);
+    f.history.push(record);
+    const task = f.runtime.get(id);
+    assert.ok(task.kind === "child" && task.status === "completed");
+    assert.deepEqual(task.resource, { kind: "terminal", id: "t7", open: fail });
+    assert.equal(task.response, "keep me");
+    assert.match(task.diagnostic!, fail ? /native close failed/ : /^Owned terminal closed/);
+  });
+
+for (const [mode, invocations, failure] of [
+  ["finished", 1, undefined],
+  ["missing", 1, /ownership unconfirmed.*not_found/],
+  ["not confirmed", 2, /closure unconfirmed/],
+  ["malformed get", 1, /ownership unconfirmed.*malformed terminal state/],
+  ["contradictory get", 1, /ownership unconfirmed.*malformed terminal state/],
+  ["contradictory kill", 2, /closure unconfirmed.*malformed terminal state/],
+  ["malformed kill", 2, /closure unconfirmed.*malformed terminal state/],
+  ["pending kill", 2, /closure unconfirmed/],
+  ["remote address", 0, /ownership unconfirmed.*invalid local terminal address/],
+] as const)
+  test("recovered core close: " + mode, async (t) => {
+    const f = await fixture(t);
+    const address = mode === "remote address" ? "remote/t7" : "t7";
+    f.history.push({ ...coreHistory("recovered", address), status: "completed", response: "keep me" });
+    const core = t.mock.fn(async (_program, _args, input: string) => {
+      const { method, params } = JSON.parse(input);
+      assert.deepEqual(params, { terminal: "t7" });
+      const kill = method === "terminal.kill";
+      let state = kill ? "finished" : "live";
+      let reason: unknown = null;
+      if (mode === "finished") state = "finished";
+      if (mode === "malformed get" || (kill && mode === "malformed kill")) {
+        state = "finished";
+        reason = { invalid: true };
+      }
+      if (kill && mode === "pending kill") reason = "spawn_pending";
+      if (kill && mode === "not confirmed") state = "live";
+      if (mode === (kill ? "contradictory kill" : "contradictory get")) {
+        state = "live";
+        reason = "exited";
+      }
+      const reply =
+        mode === "missing"
+          ? { error: { data: { kind: "not_found" } } }
+          : { result: { address: "t7", labels: { "shepard.task": "recovered" }, state, reason } };
+      return JSON.stringify({ jsonrpc: "2.0", id: 1, ...reply });
+    });
+    const herdr = new Herdr(undefined, {}, core);
+    t.mock.method(f.panes, "close", herdr.close.bind(herdr));
+    const restored = f.restore();
+    const closing = restored.control("recovered", "close");
+    if (failure) await assert.rejects(closing, failure);
+    const task = failure ? restored.get("recovered") : await closing;
+    if (failure) assert.match(task.diagnostic!, failure);
+    assert.ok(task.kind === "child" && task.status === "completed");
+    assert.equal(task.response, "keep me");
+    assert.equal(task.sessionId, "native-history");
+    assert.deepEqual(task.resource, { kind: "terminal", id: address, open: !!failure });
+    assert.equal(core.mock.callCount(), invocations);
+  });
+
 test("busy budget exhaustion fails with retained pane/session references and no automatic close", async (t) => {
   const f = await fixture(t);
   let now = 0,
@@ -675,8 +1333,7 @@ test("busy budget exhaustion fails with retained pane/session references and no 
   const task = await f.settled(id);
   assert.ok(task.kind === "child" && task.status === "failed");
   assert.match(task.error, /exhausted.*35-second budget.*last native busy cause/);
-  assert.equal(task.paneId, "exhausted-pane");
-  assert.equal(task.paneOpen, true);
+  assert.deepEqual(task.resource, { kind: "pane", id: "exhausted-pane", open: true });
   assert.ok(task.sessionId);
   assert.equal(starts, 1);
   assert.equal(timeout.mock.callCount(), 0);
@@ -691,7 +1348,7 @@ for (const outcome of ["completed", "stopped"] as const)
     const startup = deferred(t),
       f = await fixture(t),
       open = f.panes.open;
-    t.mock.method(f.panes, "open", async (...args: Parameters<PaneAdapter["open"]>) => {
+    t.mock.method(f.panes, "open", async (...args: Parameters<NativeAdapter["open"]>) => {
       await open(...args);
       await startup.gate;
       throw outcome === "completed" ? Object.create(null) : new Error("owned startup failure");
@@ -720,7 +1377,7 @@ for (const outcome of ["completed", "stopped"] as const)
     if (after.kind === "child" && after.status === "completed") assert.equal(after.response, "accepted");
     if (after.status === "stopped") assert.equal(after.cause, "stop");
   });
-test("unprintable close failure preserves its cause and does not prevent IPC cleanup", async (t) => {
+test("unprintable close failure preserves uncertainty and does not prevent IPC cleanup", async (t) => {
   const f = await fixture(t),
     { id, child } = await f.running(),
     failure = Object.defineProperty(new Error(), "message", {
@@ -734,15 +1391,14 @@ test("unprintable close failure preserves its cause and does not prevent IPC cle
   t.mock.method(f.panes, "close", async () => {
     throw failure;
   });
-  await assert.rejects(
-    f.runtime.control(id, "close"),
-    (error) => error instanceof AggregateError && error.errors.includes(failure) && error.cause === failure,
-  );
+  await assert.rejects(f.runtime.control(id, "close"), /Unprintable error/);
+  const task = f.runtime.get(id);
   await assert.rejects(asking);
   assert.throws(() => f.runtime.connection(id));
   await assert.rejects(stat(dirname(f.bindings.get(id)!.endpoint)));
-  const task = f.runtime.get(id);
   assert.ok(task.kind === "child" && task.status === "stopped" && task.cause === "close");
+  assert.match(task.diagnostic!, /Native close unconfirmed: Unprintable error/);
+  assert.equal(task.resource?.open, true);
   assert.equal(task.questions.at(-1)?.state, "cancelled");
 });
 async function blockedAcquisition(t: test.TestContext) {
@@ -751,16 +1407,20 @@ async function blockedAcquisition(t: test.TestContext) {
     open = f.panes.open;
   let entered = false,
     finished = false;
-  t.mock.method(f.panes, "open", async (input: Parameters<PaneAdapter["open"]>[0], owned: (id: string) => void) => {
-    if (entered) return open(input, owned);
-    entered = true;
-    try {
-      await gate;
-      owned("late-owned-pane");
-    } finally {
-      finished = true;
-    }
-  });
+  t.mock.method(
+    f.panes,
+    "open",
+    async (input: Parameters<NativeAdapter["open"]>[0], owned: Parameters<NativeAdapter["open"]>[1]) => {
+      if (entered) return open(input, owned);
+      entered = true;
+      try {
+        await gate;
+        owned({ kind: "pane", id: "late-owned-pane", open: true });
+      } finally {
+        finished = true;
+      }
+    },
+  );
   return { f, release, entered: () => entered, finished: () => finished };
 }
 for (const action of ["stop", "close", "dispose"] as const)
@@ -777,7 +1437,7 @@ for (const action of ["stop", "close", "dispose"] as const)
       const record = f.host.record;
       t.mock.method(f.host, "record", (entry: Parameters<typeof record>[0], initial: boolean) => {
         const accepted = record(entry, initial);
-        if (!requested && entry.kind === "child" && entry.taskId === id && entry.paneId === "late-owned-pane") {
+        if (!requested && entry.kind === "child" && entry.taskId === id && entry.resource?.id === "late-owned-pane") {
           requested = true;
           assert.equal(settled, false);
           knownClose = f.runtime.control(id, "close");
@@ -808,14 +1468,13 @@ for (const action of ["stop", "close", "dispose"] as const)
     }
     if (action === "dispose") {
       assert.equal(f.history.length, before);
-      assert.ok(!("paneId" in f.runtime.get(id)));
+      assert.ok(!("resource" in f.runtime.get(id)));
       assert.ok(f.diagnostics.some((d) => d.includes(id) && d.includes("late-owned-pane") && d.includes("session")));
     } else {
-      await until(() => "paneId" in f.runtime.get(id));
+      await until(() => "resource" in f.runtime.get(id));
       const task = f.runtime.get(id);
       assert.ok(task.kind === "child" && task.status === "stopped" && task.cause === action);
-      assert.equal(task.paneId, "late-owned-pane");
-      assert.equal(task.paneOpen, action !== "close");
+      assert.deepEqual(task.resource, { kind: "pane", id: "late-owned-pane", open: action !== "close" });
       if (action === "close")
         assert.equal(task.diagnostic, "Owned pane closed; process termination is not independently confirmed");
       else assert.match(task.diagnostic ?? "", /unconfirmed/);
@@ -823,24 +1482,35 @@ for (const action of ["stop", "close", "dispose"] as const)
     assert.equal(f.runtime["live"].has(id), action === "stop");
     assert.deepEqual(f.closed, action === "close" ? ["late-owned-pane"] : []);
   });
-test("pane ownership survives a failed task projection and remains explicitly closable", async (t) => {
-  const gate = await blockedAcquisition(t),
-    { f } = gate;
-  const id = await f.runtime.start("test", "never");
-  await until(gate.entered);
-  f.failRecording(true);
-  gate.release();
-  await until(() => f.diagnostics.some((d) => d.includes("recording failed")));
-  const acquired = f.runtime.get(id);
-  assert.ok(acquired.kind === "child" && acquired.paneId === "late-owned-pane");
-  assert.ok(f.diagnostics.some((d) => d.includes(id) && d.includes("late-owned-pane")));
-  f.failRecording(false);
-  const task = await f.runtime.control(id, "close");
-  assert.ok(task.kind === "child" && task.status === "stopped");
-  assert.equal(task.paneId, "late-owned-pane");
-  assert.equal(task.paneOpen, false);
-  assert.deepEqual(f.closed, ["late-owned-pane"]);
-});
+for (const failure of ["branch inspection", "append"] as const)
+  test("pane ownership survives failed " + failure + " and remains explicitly closable", async (t) => {
+    const gate = await blockedAcquisition(t),
+      { f } = gate;
+    const id = await f.runtime.start("test", "never");
+    await until(gate.entered);
+    if (failure === "branch inspection") {
+      const visible = f.host.visible;
+      let first = true;
+      t.mock.method(f.host, "visible", (taskId: string) => {
+        if (first) {
+          first = false;
+          throw new Error("branch inspection failed");
+        }
+        return visible(taskId);
+      });
+    } else f.failRecording(true);
+    gate.release();
+    await until(() =>
+      f.diagnostics.some((d) => d.includes("recording failed") && d.includes(id) && d.includes("late-owned-pane")),
+    );
+    const acquired = f.runtime.get(id);
+    assert.ok(acquired.kind === "child" && acquired.resource?.id === "late-owned-pane");
+    f.failRecording(false);
+    const task = await f.runtime.control(id, "close");
+    assert.ok(task.kind === "child" && task.status === "stopped");
+    assert.deepEqual(task.resource, { kind: "pane", id: "late-owned-pane", open: false });
+    assert.deepEqual(f.closed, ["late-owned-pane"]);
+  });
 test("workflow stop retains a child acquired after cancellation without dispatch or pane closure", async (t) => {
   const gate = await blockedAcquisition(t),
     { f } = gate;
@@ -853,10 +1523,52 @@ test("workflow stop retains a child acquired after cancellation without dispatch
   assert.equal(f.runtime.get(id).status, "stopped");
   const task = f.runtime.get(child);
   assert.ok(task.kind === "child" && task.status === "stopped");
-  assert.equal(task.paneId, "late-owned-pane");
+  assert.deepEqual(task.resource, { kind: "pane", id: "late-owned-pane", open: true });
   assert.equal(f.children.size, 0);
   assert.deepEqual(f.closed, []);
 });
+test("resource-less close reports failed IPC cleanup without undoing relinquishment", async (t) => {
+  const startup = deferred(t);
+  const f = await fixture(t, { limit: 1 });
+  const open = f.panes.open;
+  let first = true;
+  const launching = t.mock.method(f.panes, "open", async (...args: Parameters<typeof open>) => {
+    if (!first) return open(...args);
+    first = false;
+    await startup.gate;
+    args[0].signal!.throwIfAborted();
+  });
+  const id = await f.runtime.start("test", "never dispatch");
+  await until(() => launching.mock.callCount() === 1);
+  const queued = await f.runtime.start("test", "after relinquishment");
+  assert.equal(f.runtime.get(queued).status, "queued");
+  const listener = f.runtime["live"].get(id)!.listener!;
+  const disposeListener = listener.dispose;
+  const cleanupError = new Error("IPC cleanup failed");
+  t.mock.method(listener, "dispose", async () => {
+    await disposeListener();
+    throw cleanupError;
+  });
+  const disposeRuntime = f.runtime.dispose.bind(f.runtime);
+  t.mock.method(f.runtime, "dispose", () => disposeRuntime().catch(() => {}));
+  const closing = f.runtime.control(id, "close");
+  void closing.catch(() => {});
+  assert.equal(f.runtime.get(id).status, "stopped");
+  startup.release();
+  await assert.rejects(closing, (error: unknown) => {
+    assert.ok(error instanceof AggregateError && error.cause === cleanupError);
+    assert.deepEqual(error.errors, [cleanupError]);
+    return true;
+  });
+  const task = f.runtime.get(id);
+  assert.ok(task.kind === "child" && task.status === "stopped" && task.cause === "close");
+  assert.equal(task.resource, undefined);
+  assert.match(task.diagnostic!, /closure and process termination are unconfirmed/);
+  assert.ok(f.diagnostics.includes("Shepard endpoint cleanup failed: IPC cleanup failed"));
+  await f.running(queued);
+  assert.deepEqual(f.closed, []);
+});
+
 test("recovered pane-less starting assignments can be relinquished and release admission", async (t) => {
   const f = await fixture(t, { limit: 1 });
   const recovered = f.restore([
@@ -875,7 +1587,7 @@ test("recovered pane-less starting assignments can be relinquished and release a
   assert.equal(recovered.get(queued).status, "queued");
   const task = await recovered.control("pane-less", "close");
   assert.ok(task.status === "stopped" && task.cause === "close");
-  assert.ok(!("paneId" in task) && !("paneOpen" in task));
+  assert.ok(!("resource" in task));
   assert.match(task.diagnostic ?? "", /unconfirmed/);
   await until(() => recovered.get(queued).status === "running");
   assert.deepEqual(f.closed, []);
@@ -909,7 +1621,7 @@ for (const outcome of ["timeout", "cancel"] as const)
       assert.ok(task.status === "stopped" && task.cause === "stop");
       assert.doesNotMatch(task.diagnostic ?? "", /timed out/);
     }
-    assert.ok(task.kind === "child" && task.paneId === "late-owned-pane");
+    assert.ok(task.kind === "child" && task.resource?.id === "late-owned-pane");
     assert.equal(f.children.size, 0);
     assert.deepEqual(f.closed, []);
   });
@@ -962,8 +1674,9 @@ test("a bridge fault retains ownership of a later native close through retiremen
     throw new Error("first native close failed");
   });
   await assert.rejects(f.runtime.control(id, "close"), /first native close failed/);
+  assert.match(f.runtime.get(id).diagnostic!, /first native close failed/);
   assert.equal(f.runtime["live"].has(id), false);
-  assert.ok(f.runtime.get(id).kind === "child" && "paneId" in f.runtime.get(id));
+  assert.ok(f.runtime.get(id).kind === "child" && "resource" in f.runtime.get(id));
   let entered = false;
   const close = t.mock.method(f.panes, "close", async () => {
     entered = true;
@@ -976,49 +1689,57 @@ test("a bridge fault retains ownership of a later native close through retiremen
     retiring = f.runtime.dispose();
   assert.equal(await Promise.race([retiring.then(() => "settled"), delay(10).then(() => "pending")]), "pending");
   release();
-  await Promise.all([closing, retiring]);
+  await assert.rejects(closing, /retired during close/);
+  await retiring;
   assert.equal(f.history.length, before);
   assert.equal(close.mock.callCount(), 1);
 });
 
-test("disposal surfaces both native close and IPC cleanup failures without retrying disposal", async (t) => {
-  const held = deferred(t),
-    server = captureServer(t);
-  const nativeClose = Server.prototype.close;
-  const f = await fixture(t),
-    { id } = await f.running(),
-    owner = f.runtime["live"].get(id)!;
-  const close = t.mock.method(f.panes, "close", async () => {
-    await held.gate;
-    throw new Error("pane close failed");
-  });
-  failOnceClose(t, "IPC cleanup failed");
-  const closing = f.runtime.control(id, "close");
-  void closing.catch(() => {});
-  await until(() => close.mock.callCount() === 1);
-  const disposal = owner.disposal,
-    disposing = f.runtime.dispose();
-  void disposing.catch(() => {});
-  held.release();
-  try {
-    await assert.rejects(disposing, (error) => {
-      assert.ok(error instanceof AggregateError);
-      assert.deepEqual(error.errors.map(errorText).sort(), ["IPC cleanup failed", "pane close failed"]);
-      assert.equal(error.cause, error.errors[0]);
-      return true;
+for (const retire of [false, true])
+  test("close preserves both native and IPC failures with retirement=" + retire, async (t) => {
+    const held = deferred(t),
+      server = captureServer(t);
+    const nativeClose = Server.prototype.close;
+    const f = await fixture(t),
+      { id } = await f.running(),
+      owner = f.runtime["live"].get(id)!;
+    const socketDirectory = owner.listener!.directory;
+    const close = t.mock.method(f.panes, "close", async () => {
+      await held.gate;
+      throw new Error("pane close failed");
     });
-    await assert.rejects(closing, /pane close failed; IPC cleanup failed/);
-    assert.equal(f.runtime.dispose(), disposing);
-    assert.equal(f.runtime["live"].get(id), owner);
-    assert.equal(owner.disposal, disposal);
-    await assert.rejects(disposal!, /IPC cleanup failed/);
-    assert.equal(server().listening, true);
-  } finally {
-    // The rejection was inspected above; teardown observes that same failed operation, never retries it.
-    t.mock.method(f.runtime, "dispose", () => disposing.catch(() => {}));
-    await new Promise<void>((resolve) => nativeClose.call(server(), () => resolve()));
-  }
-});
+    failOnceClose(t, "IPC cleanup failed");
+    const closing = f.runtime.control(id, "close");
+    void closing.catch(() => {});
+    await until(() => close.mock.callCount() === 1);
+    const disposal = owner.disposal,
+      disposing = retire ? f.runtime.dispose() : undefined;
+    void disposing?.catch(() => {});
+    held.release();
+    try {
+      if (disposing)
+        await assert.rejects(disposing, (error) => {
+          assert.ok(error instanceof AggregateError);
+          assert.deepEqual(error.errors.map(errorText).sort(), ["IPC cleanup failed", "pane close failed"]);
+          assert.equal(error.cause, error.errors[0]);
+          return true;
+        });
+      await assert.rejects(closing, /pane close failed; IPC cleanup failed/);
+      if (disposing) assert.equal(f.runtime.dispose(), disposing);
+      assert.equal(f.runtime["live"].get(id), owner);
+      assert.equal(owner.disposal, disposal);
+      await assert.rejects(disposal!, /IPC cleanup failed/);
+      assert.equal(server().listening, true);
+    } finally {
+      // The rejection was inspected above; teardown observes that same failed operation, never retries it.
+      t.mock.method(f.runtime, "dispose", () => (disposing ?? disposal!).catch(() => {}));
+      try {
+        await new Promise<void>((resolve) => nativeClose.call(server(), () => resolve()));
+      } finally {
+        await fs.rm(socketDirectory, { recursive: true, force: true });
+      }
+    }
+  });
 for (const cause of ["stop", "interrupt"] as const)
   test(cause + " cancels parent questions before a failed native abort without confirming cancellation", async (t) => {
     const f = await fixture(t),
@@ -1035,7 +1756,8 @@ for (const cause of ["stop", "interrupt"] as const)
     assert.ok(task.kind === "child" && task.pendingControl === cause);
     assert.equal(task.status, "running");
     assert.equal(task.activity, "unknown");
-    assert.match(task.diagnostic ?? "", /Native abort unconfirmed/);
+    assert.match(task.diagnostic ?? "", /Pi has not acknowledged/);
+    assert.match(task.diagnostic ?? "", /abort request failed.*native abort unconfirmed/);
     assert.equal(task.questions[0].state, "cancelled");
     await assert.rejects(f.runtime.reply(id, questionId, "stale"), /Stale/);
     await assert.rejects(asking, /cancel|abort/i);

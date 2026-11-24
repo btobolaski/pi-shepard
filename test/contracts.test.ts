@@ -16,7 +16,17 @@ import { childExtension } from "../src/child.ts";
 import { connect, type Binding, type ChildMethods } from "../src/bridge.ts";
 import { Catalog } from "../src/catalog.ts";
 import { isReference, parseRecord, type TaskDetail } from "../src/types.ts";
-import { busyError, deferred, fakePi, fakePermissions, until, tempDir, binding, agent } from "./harness.ts";
+import {
+  busyError,
+  captureServer,
+  deferred,
+  fakePi,
+  fakePermissions,
+  until,
+  tempDir,
+  binding,
+  agent,
+} from "./harness.ts";
 
 // Capture before all test mocks: nested mock cleanup can leave an earlier fixture wrapper installed.
 const openNative = Herdr.prototype.open;
@@ -86,8 +96,7 @@ async function historical(t: test.TestContext) {
     cwd: process.cwd(),
     sessionId: "native-child",
     sessionFile: "/native/child.jsonl",
-    paneId: "pane",
-    paneOpen: true,
+    resource: { kind: "pane", id: "pane", open: true },
     questions: [],
     progress: [],
     children: [],
@@ -113,15 +122,19 @@ async function running(t: test.TestContext, configure?: (fake: ReturnType<typeof
   let launch!: Binding;
   const children = new Map<string, ReturnType<typeof fakePi>>();
   t.mock.method(Herdr.prototype, "checkParent", () => {});
-  t.mock.method(Herdr.prototype, "open", async (input: Parameters<Herdr["open"]>[0], owned: (id: string) => void) => {
-    owned("owned-pane");
-    launch = input.binding;
-    child = fakePi(input.binding);
-    children.set(input.binding.taskId, child);
-    const permission = fakePermissions(input.binding);
-    childExtension(child.pi, input.binding, async () => permission.provider);
-    await child.emit("session_start");
-  });
+  t.mock.method(
+    Herdr.prototype,
+    "open",
+    async (input: Parameters<Herdr["open"]>[0], owned: Parameters<Herdr["open"]>[1]) => {
+      owned({ kind: "pane", id: "owned-pane", open: true });
+      launch = input.binding;
+      child = fakePi(input.binding);
+      children.set(input.binding.taskId, child);
+      const permission = fakePermissions(input.binding);
+      childExtension(child.pi, input.binding, async () => permission.provider);
+      await child.emit("session_start");
+    },
+  );
   const f = await parent(t, undefined, configure);
   const anchor = f.manager.appendCustomEntry("anchor", {});
   const started = await f.tool("shepard_start", {
@@ -310,7 +323,15 @@ test("native compaction retains only active-branch task references", async (t) =
     (list.details as { tasks: { taskId: string }[] }).tasks.map((t) => t.taskId),
     ["kept"],
   );
-  assert.equal(((await f.tool("shepard_inspect", { taskId: "kept" })).details as TaskDetail).status, "completed");
+  const inspected = (await f.tool("shepard_inspect", { taskId: "kept" })).details as TaskDetail;
+  assert.ok(inspected.kind === "child" && inspected.status === "completed");
+  assert.deepEqual(inspected.resource, { kind: "pane", id: "pane", open: true });
+  const retained = f.manager
+    .getBranch()
+    .filter((entry) => entry.type === "custom" && entry.customType === HISTORY_TYPE);
+  assert.equal(retained.length, 1);
+  assert.ok(retained[0].type === "custom");
+  assert.deepEqual(retained[0].data, f.task);
   await assert.rejects(f.tool("shepard_inspect", { taskId: "abandoned" }), /Unknown owned/);
 });
 test("truncated output points to native history and retains full details", async (t) => {
@@ -468,10 +489,14 @@ test("navigation retains late pane acquisition without appending hidden facts", 
     anchor = f.manager.getLeafId();
   assert.ok(anchor);
   const closed = t.mock.method(Herdr.prototype, "close", async () => {});
-  t.mock.method(Herdr.prototype, "open", async (_input: Parameters<Herdr["open"]>[0], owned: (id: string) => void) => {
-    await held.wait();
-    owned("late-other-branch-pane");
-  });
+  t.mock.method(
+    Herdr.prototype,
+    "open",
+    async (_input: Parameters<Herdr["open"]>[0], owned: Parameters<Herdr["open"]>[1]) => {
+      await held.wait();
+      owned({ kind: "pane", id: "late-other-branch-pane", open: true });
+    },
+  );
   const started = await f.tool("shepard_start", {
     agent: "test",
     prompt: "old branch",
@@ -498,6 +523,51 @@ test("navigation retains late pane acquisition without appending hidden facts", 
   );
   assert.equal(closed.mock.callCount(), 0);
 });
+for (const fail of [false, true])
+  test(
+    "endpoint fault during close preserves unacknowledged interrupt in live state and replay, fail=" + fail,
+    async (t) => {
+      const server = captureServer(t);
+      const held = holdCall(t);
+      const f = await running(t);
+      const ref = { taskId: f.id };
+      t.mock.method(Herdr.prototype, "close", async () => {
+        await held.wait();
+        if (fail) throw new Error("pane close failed");
+      });
+      const pending = (await f.tool("shepard_interrupt", ref)).details as TaskDetail;
+      assert.ok(pending.kind === "child" && pending.pendingControl === "interrupt");
+      assert.equal(pending.activity, "unknown");
+      assert.match(pending.diagnostic!, /Pi has not acknowledged.*interrupt/);
+
+      function check(task: TaskDetail) {
+        assert.ok(task.kind === "child" && task.status === "stopped" && task.cause === "close");
+        assert.equal(task.pendingControl, "interrupt");
+        assert.equal(task.activity, "unknown");
+        assert.match(task.diagnostic!, /Pi has not acknowledged.*interrupt/);
+        if (fail) assert.match(task.diagnostic!, /pane close failed/);
+        else assert.doesNotMatch(task.diagnostic!, /injected endpoint fault/);
+        assert.deepEqual(task.resource, { kind: "pane", id: "owned-pane", open: fail });
+      }
+      const closing = f.tool("shepard_close", ref);
+      void closing.catch(() => {});
+      try {
+        await until(held.entered);
+        server().emit("error", new Error("injected endpoint fault"));
+        const fault = (await f.tool("shepard_inspect", ref)).details as TaskDetail;
+        assert.match(fault.diagnostic!, /injected endpoint fault/);
+      } finally {
+        held.release();
+      }
+      if (fail) await assert.rejects(closing, /pane close failed/);
+      else check((await closing).details as TaskDetail);
+      check((await f.tool("shepard_inspect", ref)).details as TaskDetail);
+      await f.emit("session_shutdown", { reason: "reload" });
+      await f.emit("session_start");
+      check((await f.tool("shepard_inspect", ref)).details as TaskDetail);
+    },
+  );
+
 test("actual shutdown joins a pending native close without publishing into an absent branch", async (t) => {
   const held = holdCall(t);
   const f = await running(t);
@@ -847,6 +917,11 @@ for (const [name, change] of Object.entries({
   failure: { status: "failed" },
   cause: { status: "stopped", cause: "invented" },
   pane: { paneId: "unpaired" },
+  paneOpen: { paneOpen: true },
+  legacyPair: { paneId: "legacy", paneOpen: true },
+  unknownResource: { resource: { kind: "tab", id: "t7", open: true } },
+  incompleteResource: { resource: { kind: "terminal", id: "t7" } },
+  mixedResource: { paneId: "legacy", paneOpen: true, resource: { kind: "terminal", id: "t7", open: true } },
   diagnostic: { diagnostic: 42 },
   questionIdentity: {
     questions: [
@@ -885,6 +960,7 @@ for (const [name, change] of Object.entries({
   });
 for (const record of [
   { kind: "workflow", taskId: "w", status: "running" },
+  { kind: "workflow", taskId: "w", name: "test", status: "running", resource: { kind: "pane", id: "p1", open: true } },
   { kind: "workflow", taskId: "w", name: "test", status: "completed" },
   {
     kind: "progress",
@@ -975,7 +1051,7 @@ for (const file of [undefined, "/native/sessions/workspace/parent-session.jsonl"
     t.mock.method(
       Herdr.prototype,
       "open",
-      async function (this: Herdr, input: Parameters<Herdr["open"]>[0], owned: (id: string) => void) {
+      async function (this: Herdr, input: Parameters<Herdr["open"]>[0], owned: Parameters<Herdr["open"]>[1]) {
         directories.push(input.directory);
         await open.call(this, input, owned);
       },
@@ -989,10 +1065,14 @@ for (const file of [undefined, "/native/sessions/workspace/parent-session.jsonl"
       file ? "/native/sessions/workspace/parent-session" : join(getAgentDir(), "sessions", f.manager.getSessionId()),
     ]);
   });
-test("catalog ignores invalid launch settings while launches refresh them", async (t) => {
+test("catalog ignores invalid launch settings and missing host identity while launches refresh settings", async (t) => {
   const f = await running(t);
   const settings = join(f.home, ".pi/agent/shepard/settings.json");
   await writeFile(settings, '{"maxConcurrentChildren":0}');
+  const identity = t.mock.method(Herdr.prototype, "checkParent", () =>
+    assert.fail("catalog must work without a recognized parent host"),
+  );
+  // The catalog must not consult the adapter, even with no acceptable host.
   const listing = (await f.tool("shepard_catalog", {})).details as {
     agents: { name: string }[];
   };
@@ -1000,6 +1080,8 @@ test("catalog ignores invalid launch settings while launches refresh them", asyn
     listing.agents.map((agent) => agent.name),
     ["test"],
   );
+  assert.equal(identity.mock.callCount(), 0);
+  identity.mock.restore();
   await assert.rejects(f.tool("shepard_start", { agent: "test", prompt: "invalid" }), /maxConcurrentChildren/);
   await writeFile(settings, '{"maxConcurrentChildren":1}');
   const accepted = (await f.tool("shepard_start", { agent: "test", prompt: "refreshed" })).details as {
@@ -1053,8 +1135,7 @@ test("historical references do not manufacture execution and recovered close own
     parentSessionId,
     taskId: "historical-child",
     parentTaskId: "historical-workflow",
-    paneId: "historical-pane",
-    paneOpen: true,
+    resource: { kind: "pane", id: "historical-pane", open: true },
   });
   manager.appendCustomEntry(HISTORY_TYPE, {
     kind: "progress",
@@ -1091,12 +1172,14 @@ test("historical references do not manufacture execution and recovered close own
   const workflow = (await f.tool("shepard_inspect", { taskId: "historical-workflow" })).details as TaskDetail;
   assert.equal(workflow.status, "running");
   assert.deepEqual(workflow.children, ["historical-child"]);
-  t.mock.method(Herdr.prototype, "close", async (pane: string) => {
-    assert.equal(pane, "historical-pane");
+  t.mock.method(Herdr.prototype, "close", async (resource: Parameters<Herdr["close"]>[0], taskId: string) => {
+    assert.deepEqual(resource, { kind: "pane", id: "historical-pane", open: true });
+    assert.equal(taskId, "historical-child");
     await held.wait();
   });
   const beforeClose = branchIds(manager);
   const closing = f.tool("shepard_close", { taskId: "historical-child" });
+  void closing.catch(() => {});
   await until(held.entered);
   // Only the stopped state is new; replay must not duplicate either settled question.
   assert.equal(branchIds(manager).length, beforeClose.length + 1);
@@ -1144,7 +1227,9 @@ test("historical references do not manufacture execution and recovered close own
   const shutdown = f.emit("session_shutdown", { reason: "reload" });
   assert.equal(await Promise.race([shutdown.then(() => "settled"), delay(10).then(() => "pending")]), "pending");
   held.release();
-  await Promise.all([closing, shutdown]);
+  await assert.rejects(closing, /retired during close/);
+  await shutdown;
+  assert.equal(manager.getLeafId(), closingLeaf);
   assert.equal(launch.mock.callCount(), 0);
 });
 test("a hidden workflow result cannot be accepted without required outcome recording", async (t) => {
@@ -1187,11 +1272,15 @@ for (const busy of [true, false])
         },
         { env: "1", pane: "parent-pane", workspace: "parent-workspace" },
       );
-      t.mock.method(Herdr.prototype, "open", (input: Parameters<Herdr["open"]>[0], owned: (id: string) => void) => {
-        signal = input.signal;
-        return openNative.call(herdr, input, owned);
-      });
-      const close = t.mock.method(Herdr.prototype, "close", async (_paneId: string) => {});
+      t.mock.method(
+        Herdr.prototype,
+        "open",
+        (input: Parameters<Herdr["open"]>[0], owned: Parameters<Herdr["open"]>[1]) => {
+          signal = input.signal;
+          return openNative.call(herdr, input, owned);
+        },
+      );
+      const close = t.mock.method(Herdr.prototype, "close", async () => {});
       const started = (await f.tool("shepard_start", { agent: "test", prompt: "must not dispatch" })).details as {
         taskId: string;
       };
@@ -1209,11 +1298,11 @@ for (const busy of [true, false])
       await closing;
       const after = (await f.tool("shepard_inspect", started)).details as TaskDetail;
       assert.ok(after.kind === "child" && after.status === "stopped" && after.cause === "close");
-      assert.equal(after.paneId, "cancelled-start-pane");
+      assert.deepEqual(after.resource, { kind: "pane", id: "cancelled-start-pane", open: false });
       assert.equal(commands.length, 2, "one tab and one start, no retry after cancellation");
       assert.deepEqual(
         close.mock.calls.map((call) => call.arguments),
-        [["cancelled-start-pane"]],
+        [[{ kind: "pane", id: "cancelled-start-pane", open: true }, started.taskId]],
       );
       const diagnostics = f.diagnostics.filter(
         (message) => message.includes(started.taskId) && message.includes("native startup failed"),
