@@ -30,6 +30,9 @@ pi -e .
 pi install /path/to/pi-shepard
 ```
 
+Install the package for both [pi-shepard-parent](skills/pi-shepard-parent/SKILL.md) and
+[pi-shepard-child](skills/pi-shepard-child/SKILL.md); a parent's `pi -e .` alone does not load skills in its children.
+
 Pi loads `src/index.ts` from the package manifest; no compiled copy is required. For a local checkout, an operator can
 provide the already-installed fork without fetching or copying its code:
 
