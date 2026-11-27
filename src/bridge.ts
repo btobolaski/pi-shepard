@@ -55,6 +55,8 @@ export type Binding = {
 };
 const ajv = new Ajv();
 const validators = Object.fromEntries(Object.entries(schemas).map(([name, schema]) => [name, ajv.compile(schema)]));
+/** Full socket pathname budget in bytes: macOS has a 104-byte sun_path including the NUL terminator. */
+export const MAX_SOCKET_PATH_BYTES = 103;
 export const MAX_RECORD = 1024 * 1024;
 export type Channel<R extends object> = {
   rpc: BirpcReturn<R>;
@@ -157,8 +159,13 @@ export async function waitFor<T>(pending: Promise<T>, signal?: AbortSignal): Pro
 
 /** Allocate a private listener; the parent Runtime owns socket and temp-directory teardown. */
 export async function listen(accept: (socket: Socket) => void, failed: (error: Error) => void) {
-  const directory = await mkdtemp(join(tmpdir(), "shp-"));
-  const path = join(directory, "child.sock");
+  const root = tmpdir();
+  const prefix = "shp-";
+  const filename = "child.sock";
+  // mkdtemp will append six ASCII bytes to the prefix.
+  const fits = Buffer.byteLength(join(root, prefix + "XXXXXX", filename)) <= MAX_SOCKET_PATH_BYTES;
+  const directory = await mkdtemp(join(fits ? root : "/tmp", prefix));
+  const path = join(directory, filename);
   const server = createServer(accept);
   const dispose = async () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));

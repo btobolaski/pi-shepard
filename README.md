@@ -152,10 +152,13 @@ its own readiness; late old-channel callbacks do not cancel replacement question
 evict the current binding; candidates remain replaceable without a separate handshake timer. The unfinished decoded tail
 is bounded separately from the completed UTF-8 record's byte bound, checked before JSON parsing. Malformed JSON and
 oversized input close the connection; invalid application payloads return readable errors. Owner-only temporary
-directories and launch identity provide cooperative routing, not OS isolation or a durable mailbox. Caller-wait
-cancellation does not cancel remote execution: the library retains its call until reply, timeout or closure. Native
-model abort is a separate operation. Retiring a validated binding, including explicit close, reports disconnected
-independently of task outcome or resource/process lifetime. Inspect uncertain state rather than resubmitting work.
+directories and launch identity provide cooperative routing, not OS isolation or a durable mailbox. If the full socket
+pathname under the parent’s temporary directory would exceed 103 bytes, Shepard creates that socket’s private directory
+under `/tmp` instead, without changing `TMPDIR`. The parent must be able to write there and the child must see the same
+`/tmp`; if allocation fails, child startup fails. Caller-wait cancellation does not cancel remote execution: the library
+retains its call until reply, timeout or closure. Native model abort is a separate operation. Retiring a validated
+binding, including explicit close, reports disconnected independently of task outcome or resource/process lifetime.
+Inspect uncertain state rather than resubmitting work.
 
 The parent Runtime directly owns launch work, socket/RPC, listener/temp directory and acquired resource references;
 there is no separate lifecycle/protocol forwarding owner. Ownership is independent of publication. Teardown joins

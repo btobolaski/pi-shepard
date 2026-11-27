@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createConnection, Server, Socket } from "node:net";
 import { once } from "node:events";
-import { access, stat } from "node:fs/promises";
+import { access, mkdir, mkdtemp, rm, stat } from "node:fs/promises";
 import { dirname } from "node:path";
 import {
   connect,
@@ -10,6 +10,7 @@ import {
   socketRpc,
   waitFor,
   MAX_RECORD,
+  MAX_SOCKET_PATH_BYTES,
   type ChildMethods,
   type ParentMethods,
 } from "../src/bridge.ts";
@@ -59,6 +60,57 @@ async function setup(t: test.TestContext, parentSessionId = "parent") {
     },
   };
 }
+for (const atLimit of [false, true])
+  test(`two listeners route independently with TMPDIR ${atLimit ? "at" : "beyond"} the socket budget`, async () => {
+    const fixtureRoot = await mkdtemp("/tmp/shp-test-");
+    // Both candidates have the same character count. Only the multibyte root overflows before mkdtemp’s suffix.
+    const before = fixtureRoot + "/";
+    const after = "/shp-XXXXXX/child.sock"; // XXXXXX stands for the six ASCII bytes added by mkdtemp.
+    const padding = MAX_SOCKET_PATH_BYTES - Buffer.byteLength(before) - Buffer.byteLength(after);
+    const root = before + (atLimit ? "a" : "界").repeat(padding);
+    const previous = process.env.TMPDIR;
+    const listeners: Awaited<ReturnType<typeof listen>>[] = [];
+    const messages: string[][] = [[], []];
+    try {
+      if (!atLimit) assert.ok(Buffer.byteLength(root) > 108); // Even Linux would truncate before the random suffix.
+      await mkdir(root);
+      process.env.TMPDIR = root;
+      for (const inbox of messages) {
+        listeners.push(
+          await listen((socket) => {
+            socket.once("data", (chunk) => {
+              inbox.push(chunk.toString());
+              socket.end();
+            });
+          }, assert.fail),
+        );
+      }
+      for (const [i, listener] of listeners.entries()) {
+        const socket = createConnection(listener.path);
+        try {
+          socket.end(String(i));
+          await once(socket, "close");
+        } finally {
+          socket.destroy();
+        }
+      }
+      for (const listener of listeners) {
+        assert.equal(dirname(listener.directory), atLimit ? root : "/tmp");
+        if (atLimit) assert.equal(Buffer.byteLength(listener.path), 103); // Pin the specified limit independently.
+      }
+      assert.deepEqual(messages, [["0"], ["1"]]);
+      assert.equal(process.env.TMPDIR, root, "socket root selection must not change TMPDIR");
+    } finally {
+      if (previous === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = previous;
+      try {
+        await Promise.all(listeners.map((listener) => listener.dispose()));
+        for (const listener of listeners) await assert.rejects(access(listener.directory), { code: "ENOENT" });
+      } finally {
+        await rm(fixtureRoot, { recursive: true, force: true });
+      }
+    }
+  });
 test("listener bind failure preserves its cause and removes the private directory", async (t) => {
   const failure = new Error("causal bind failure");
   let directory = "";
