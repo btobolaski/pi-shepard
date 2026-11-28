@@ -5,7 +5,7 @@ import { listen, connect, socketRpc, type Channel, type ChildMethods, type Paren
 import { protocolTools } from "../src/herdr.ts";
 import { terminal } from "../src/types.ts";
 import { deferred, fakePi, holdStartupReturn, fakePermissions, until, binding as identity } from "./harness.ts";
-import { fixture } from "./runtime-fixture.ts";
+import { assertCompleted, fixture } from "./runtime-fixture.ts";
 
 for (const fault of ["mode", "session", "provider", "model", "missing-model", "auth"])
   test("child rejects native " + fault, async (t) => {
@@ -137,6 +137,96 @@ test("native API handoff does not prove acceptance or execution", async (t) => {
   await child.emit("agent_start");
   await until(() => f.runtime.get(id).activity === "working");
 });
+const boundary = {
+  outcome: "completed",
+  entries: [{ type: "custom", customType: "earlier-handler" }],
+  continue: false,
+  context: { contextMessages: [{ role: "assistant", content: "Finished" }], pendingMessages: [], canContinue: false },
+};
+function beforeSettle(child: ReturnType<typeof fakePi>) {
+  return child.emit("agent_before_settle", boundary);
+}
+async function expectReminder(child: ReturnType<typeof fakePi>) {
+  const [result] = await beforeSettle(child);
+  assert.partialDeepStrictEqual(result, {
+    continue: true,
+    entries: [...boundary.entries, { type: "custom_message", display: true }],
+  });
+  const { entries } = result as { entries: { content: string }[] };
+  assert.equal(entries.length, 2);
+  assert.ok(entries[1].content.split(/\W+/).includes(child.tools.get("shepard_complete")!.name));
+}
+test("three reminders leave an idle unfinished assignment holding its slot", async (t) => {
+  const f = await fixture(t, { limit: 1 }),
+    { id, child } = await f.running();
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await child.emit("agent_start");
+    await expectReminder(child);
+  }
+  assert.deepEqual(await beforeSettle(child), [undefined]);
+  await child.idle();
+  await until(() => f.runtime.get(id).activity === "idle");
+  assert.equal(f.runtime.get(id).status, "running");
+  const queued = await f.runtime.start("test", "next");
+  assert.equal(f.runtime.get(queued).status, "queued");
+  await f.runtime.send(id, "manual follow-up");
+  await child.emit("agent_start");
+  assert.deepEqual(await beforeSettle(child), [undefined]);
+  await f.complete(id, "manual result");
+  assertCompleted(f.runtime, id, "manual result");
+  await f.running(queued);
+});
+for (const duringRetries of [false, true])
+  test(`acknowledged completion stops reminders; during retries=${duringRetries}`, async (t) => {
+    const f = await fixture(t),
+      { id, child } = await f.running();
+    if (duringRetries) await expectReminder(child);
+    await f.complete(id, "only result");
+    assert.deepEqual(await beforeSettle(child), [undefined]);
+    await child.idle();
+    await f.runtime.send(id, "follow-up");
+    await child.emit("agent_start");
+    assert.deepEqual(await beforeSettle(child), [undefined]);
+    assertCompleted(f.runtime, id, "only result");
+  });
+test("other continuation and rejected completion preserve the remaining budget", async (t) => {
+  const f = await fixture(t),
+    { id, child } = await f.running();
+  await expectReminder(child);
+  for (const event of [
+    { ...boundary, continue: true },
+    { ...boundary, outcome: "error", continue: true },
+    { ...boundary, context: { ...boundary.context, pendingMessages: [{ role: "custom", content: "passive note" }] } },
+    { ...boundary, context: { ...boundary.context, pendingMessages: [{ role: "user", content: "queued" }] } },
+  ])
+    assert.deepEqual(await child.emit("agent_before_settle", event), [undefined]);
+  f.failRecording(true);
+  await assert.rejects(f.complete(id), /native append failed/);
+  f.failRecording(false);
+  assert.equal(f.runtime.get(id).status, "running");
+  await expectReminder(child);
+  await expectReminder(child);
+  assert.deepEqual(await beforeSettle(child), [undefined]);
+});
+test("an unconfirmed abort leaves reminders available", async (t) => {
+  const f = await fixture(t),
+    { id, child } = await f.running();
+  t.mock.method(child.ctx, "abort", () => {
+    throw new Error("abort not delivered");
+  });
+  const task = await f.runtime.control(id, "interrupt");
+  assert.equal(task.status, "running");
+  assert.match(task.diagnostic ?? "", /abort not delivered/);
+  await expectReminder(child);
+});
+test("observed parent disconnect disables reminders", async (t) => {
+  const f = await fixture(t),
+    { child } = await f.running();
+  await expectReminder(child);
+  await f.runtime.dispose();
+  await assert.rejects(child.tool("shepard_progress", { message: "lost" }), /disconnect|initialized/);
+  assert.deepEqual(await beforeSettle(child), [undefined]);
+});
 test("manual compaction success observes idle without settling the assignment", async (t) => {
   const f = await fixture(t),
     { id, child } = await f.running();
@@ -164,6 +254,7 @@ for (const [errorMessage, expected] of [
     const task = await f.settled(id);
     assert.ok(task.status === "failed");
     assert.equal(task.error, expected);
+    assert.deepEqual(await beforeSettle(child), [undefined]);
   });
 test("automatic compaction retry and success do not settle the active agent run", async (t) => {
   const f = await fixture(t),
@@ -209,19 +300,25 @@ test("manual compaction cancellation confirms control without agent_settled", as
   assert.ok(task.status === "stopped" && task.cause === "stop");
   assert.ok(!("pendingControl" in task));
   assert.deepEqual(f.closed, []);
+  assert.deepEqual(await beforeSettle(child), [undefined]);
 });
 test("empty terminal native diagnostics still fail the task", async (t) => {
   const f = await fixture(t),
     { id, child } = await f.running();
-  await child.emit("agent_before_settle", {
-    outcome: "error",
-    context: { contextMessages: [{ role: "assistant", errorMessage: "" }] },
-  });
+  assert.deepEqual(
+    await child.emit("agent_before_settle", {
+      ...boundary,
+      outcome: "error",
+      context: { ...boundary.context, contextMessages: [{ role: "assistant", errorMessage: "" }] },
+    }),
+    [undefined],
+  );
   await child.idle();
   await child.tool("shepard_progress", { message: "ordered after settlement" });
   const task = f.runtime.get(id);
   assert.ok(task.status === "failed");
   assert.equal(task.error, "");
+  assert.deepEqual(await beforeSettle(child), [undefined]);
 });
 test("idle and permission activity do not establish outcomes", async (t) => {
   const f = await fixture(t),
@@ -253,6 +350,7 @@ test("permission readiness delays assignment without changing native selection",
   await child.emit("session_start");
   await until(() => f.releasePermission.has(id));
   assert.deepEqual(child.messages, []);
+  assert.deepEqual(await beforeSettle(child), [undefined]);
   assert.equal(child.loadout(), selection);
   f.releasePermission.get(id)!();
   await f.running(id);
@@ -324,6 +422,7 @@ test("repeated reload during pending readiness leaves native selection and fresh
     assert.equal(writes.mock.callCount(), 0);
     assert.deepEqual(replacement.messages, []);
     assert.equal(f.runtime.get(id).status, "running");
+    assert.deepEqual(await beforeSettle(replacement), [undefined]);
   }
 });
 test("transient native agent_end errors do not settle tasks", async (t) => {
@@ -332,10 +431,7 @@ test("transient native agent_end errors do not settle tasks", async (t) => {
   await child.emit("agent_end", {
     messages: [{ role: "assistant", stopReason: "error", errorMessage: "transient" }],
   });
-  await child.emit("agent_before_settle", {
-    outcome: "completed",
-    context: { contextMessages: [] },
-  });
+  await expectReminder(child);
   await child.idle();
   assert.equal(f.runtime.get(id).status, "running");
 });
@@ -357,7 +453,9 @@ test("final native execution errors fail tasks with their diagnostic", async (t)
 test("native user abort records interrupt", async (t) => {
   const f = await fixture(t),
     { id, child } = await f.running();
+  assert.deepEqual(await child.emit("agent_before_settle", { ...boundary, outcome: "aborted" }), [undefined]);
   await child.emit("agent_settled", { aborted: true });
+  assert.deepEqual(await beforeSettle(child), [undefined]);
   await until(() => terminal(f.runtime.get(id)));
   const task = f.runtime.get(id);
   assert.ok(task.status === "stopped" && task.cause === "interrupt");
@@ -584,18 +682,28 @@ for (const completed of [false, true])
     if (completed) await f.complete(id, "first accepted response");
     const permissions = f.permissions.get(id)!;
     for (const cause of ["later initialization failed", "newest initialization failed"]) {
+      const handshake = deferred(t);
+      let connecting = false;
       permissions.provider.getPermissionsService = () => ({
         ...permissions.service,
         connectDelegation: async () => {
+          connecting = true;
+          await handshake.gate;
           throw new Error(cause);
         },
       });
       child.pi.events.emit("permissions:ready", {});
+      await until(() => connecting);
+      // Only the first refresh of an unfinished assignment precedes terminal initialization failure.
+      if (!completed && cause === "later initialization failed") await expectReminder(child);
+      else assert.deepEqual(await beforeSettle(child), [undefined]);
+      handshake.release();
       await until(() => child.diagnostics.some((message) => message.includes(cause)));
       await until(() => {
         const task = f.runtime.get(id);
         return (task.status === "failed" && task.error === cause) || task.diagnostic?.includes(cause) === true;
       });
+      assert.deepEqual(await beforeSettle(child), [undefined]);
       const task = f.runtime.get(id);
       assert.equal(task.status, completed ? "completed" : "failed");
       if (completed)

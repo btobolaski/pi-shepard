@@ -5,6 +5,8 @@ import { connect, waitFor, type Binding, type Channel, type ParentMethods, type 
 import { permissionBinding, loadPermissionProvider } from "./permissions.ts";
 import { errorText, type Activity } from "./types.ts";
 
+const completionReminderLimit = 3;
+
 function protocolResult<T>(value: T) {
   return {
     content: [{ type: "text" as const, text: JSON.stringify(value) }],
@@ -22,6 +24,10 @@ export function childExtension(pi: ExtensionAPI, binding: Binding, load = loadPe
   const questions = new Map<string, { resolve: (reply: string) => void; reject: (error: Error) => void }>();
   let nativeActivity: Activity = "unknown";
   let permissionWait = false;
+  let remindersLeft = 0;
+  function disarmReminders(): void {
+    remindersLeft = 0;
+  }
   let settledFailure: string | undefined;
   function rejectQuestions(message: string): void {
     for (const question of questions.values()) question.reject(new Error(message));
@@ -55,7 +61,11 @@ export function childExtension(pi: ExtensionAPI, binding: Binding, load = loadPe
     return { submitted: true };
   }
   const methods: ChildMethods = {
-    assign: ({ prompt }) => submit(prompt),
+    assign: ({ prompt }) => {
+      const result = submit(prompt);
+      remindersLeft = completionReminderLimit;
+      return result;
+    },
     guidance: ({ message }) => submit(message),
     reply: ({ questionId, message }) => {
       const pending = questions.get(questionId);
@@ -120,6 +130,7 @@ export function childExtension(pi: ExtensionAPI, binding: Binding, load = loadPe
   );
   function fail(error: unknown): void {
     if (lifetime.signal.aborted) return;
+    disarmReminders();
     readiness = "failed";
     initializationFailure = { cause: error };
     const message = errorText(error);
@@ -150,6 +161,7 @@ export function childExtension(pi: ExtensionAPI, binding: Binding, load = loadPe
         return;
       }
       void peer.closed.then(() => {
+        disarmReminders();
         readiness = "failed";
         rejectQuestions("Shepard parent endpoint disconnected");
       });
@@ -178,21 +190,21 @@ export function childExtension(pi: ExtensionAPI, binding: Binding, load = loadPe
     report();
   });
   function interrupted(): void {
+    disarmReminders();
     nativeActivity = "idle";
     rejectQuestions("Shepard native execution cancelled");
     if (peer && !lifetime.signal.aborted) void peer.rpc.interrupted({}).catch(() => {});
+  }
+  function nativeFailure(error: string): void {
+    disarmReminders();
+    if (peer && !lifetime.signal.aborted) void peer.rpc.failure({ error }).catch(() => {});
   }
   pi.on("session_compact_failed", (event) => {
     // Automatic compaction belongs to the agent run; manual compaction settles separately.
     if (event.reason !== "manual") return;
     nativeActivity = "idle";
     if (event.aborted) interrupted();
-    else if (peer && !lifetime.signal.aborted)
-      void peer.rpc
-        .failure({
-          error: event.errorMessage ?? "Native Pi compaction failed",
-        })
-        .catch(() => {});
+    else nativeFailure(event.errorMessage ?? "Native Pi compaction failed");
     report();
   });
   pi.on("agent_before_settle", (event) => {
@@ -202,16 +214,34 @@ export function childExtension(pi: ExtensionAPI, binding: Binding, load = loadPe
         ? ((last?.role === "assistant" ? last.errorMessage : undefined) ??
           "Native Pi execution settled with an error; inspect the child session")
         : undefined;
+    // Other handlers can still continue an error boundary. Only settled failure or cancellation is terminal.
+    if (event.outcome !== "completed") return;
+    // Defer without spending: Pi's pending input includes passive notes as well as queued turns.
+    if (!remindersLeft || event.continue || event.context.pendingMessages.length) return;
+    // The draft itself supplies the model input; canContinue before injection may be false.
+    remindersLeft--;
+    return {
+      entries: [
+        ...event.entries,
+        {
+          type: "custom_message",
+          customType: "shepard-completion-reminder",
+          content: "Submit your final text response using shepard_complete.",
+          display: true,
+        },
+      ],
+      continue: true,
+    };
   });
   pi.on("agent_settled", (event) => {
     nativeActivity = "idle";
     if (event.aborted) interrupted();
-    else if (settledFailure !== undefined && peer && !lifetime.signal.aborted)
-      void peer.rpc.failure({ error: settledFailure }).catch(() => {});
+    else if (settledFailure !== undefined) nativeFailure(settledFailure);
     report();
   });
   pi.on("session_shutdown", async (event) => {
     if (lifetime.signal.aborted) return;
+    disarmReminders();
     if (event.reason !== "reload" && event.reason !== "resume" && peer) {
       try {
         await peer.rpc.failure({
@@ -292,6 +322,7 @@ export function childExtension(pi: ExtensionAPI, binding: Binding, load = loadPe
     async execute(_id, input, signal) {
       signal?.throwIfAborted();
       const value = await waitFor(connection().rpc.complete(input), signal);
+      disarmReminders();
       return {
         ...protocolResult(value),
         terminate: true,

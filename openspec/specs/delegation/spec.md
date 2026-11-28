@@ -249,7 +249,7 @@ terminal does not prove process exit, and lost communication does not establish 
 
 #### Scenario: Child becomes idle without completing
 
-- **WHEN** a child finishes a model turn without calling its completion tool
+- **WHEN** an unfinished child reaches normal Pi settlement after any applicable completion reminders
 - **THEN** its task remains running with observed idle activity, not completed
 
 ### Requirement: Cancellation causes and confirmation
@@ -627,6 +627,59 @@ workflow's responsibility.
 - **WHEN** the endpoint is lost before the child receives its completion acknowledgement
 - **THEN** its completion call fails explicitly rather than hanging or claiming success
 - **AND** any outcome already recorded by the parent remains unchanged and inspectable, without replaying the assignment
+
+### Requirement: Bounded child completion reminders
+
+Before normal Pi settlement, if a dispatched child has reminders left and no completion acknowledgement, Shepard SHALL
+add a reminder to the child conversation to call `shepard_complete` with its final text and ask Pi to continue. If Pi
+reports pending input or a continuation already requested at that settlement, Shepard SHALL skip the reminder without
+spending the budget. Shepard SHALL issue at most three reminders per assignment. Reminders SHALL NOT record a task
+outcome.
+
+#### Scenario: A child omits explicit completion
+
+- **WHEN** a child would settle normally without acknowledged completion and still has reminders available, and Pi
+  reports neither pending input nor a continuation already requested at that settlement
+- **THEN** Shepard adds one reminder to the child conversation and asks Pi to continue without requiring the parent to
+  send guidance
+
+#### Scenario: Pending input takes precedence
+
+- **WHEN** Pi reports pending input, even a context-only note that will not trigger another turn
+- **THEN** Shepard skips the reminder without spending the budget, even if the child goes idle
+
+#### Scenario: Completion succeeds before the budget is exhausted
+
+- **WHEN** the parent accepts a child's `shepard_complete` call and the child receives the acknowledgement before
+  settlement
+- **THEN** Shepard sends no further reminders, including on later interaction in the retained child session
+- **AND** the parent's recorded response remains the sole result
+
+#### Scenario: Completion fails on a live connection
+
+- **WHEN** `shepard_complete` fails while the child remains connected and its assignment is still unfinished
+- **THEN** the failed call does not disable, reset, or spend the remaining reminders
+
+#### Scenario: Three reminders do not produce completion
+
+- **WHEN** a child whose assignment is still running would settle normally again after using all three reminders
+- **THEN** Shepard sends no fourth reminder and lets Pi settle normally
+- **AND** the task stays `running` and retains its admission slot; no terminal outcome is sent to the parent or waiting
+  workflow
+- **AND** manual guidance and explicit completion remain available, without replenishing the reminder budget
+
+#### Scenario: Native execution or the binding ends
+
+- **WHEN** the child hits a terminal native error, is aborted, or loses its connection to the owning parent
+- **THEN** Shepard does not inject a reminder for that event and preserves the existing error, cancellation, or
+  disconnect behavior
+
+#### Scenario: The child reloads
+
+- **WHEN** an already-dispatched child reloads into a fresh binding without another assignment dispatch
+- **THEN** Shepard discards any remaining reminder budget and sends no further automatic reminders for that assignment,
+  even after manual follow-up
+- **AND** Shepard does not replay the assignment
 
 ### Requirement: Task outcome and session lifetime are separate
 

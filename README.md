@@ -264,6 +264,13 @@ Children have these three tools, not the parent interface:
   record while the call blocks. Cancellation or endpoint loss fails the call rather than fabricating a reply.
 - `shepard_complete({response})` → `{taskId, status: "completed"}` only after the parent records acceptance.
 
+If an unfinished child would otherwise go idle normally, Shepard reminds it to call `shepard_complete` and asks Pi to
+continue. It sends at most three reminders per assignment, without retrying the parent's assignment or guidance. If the
+child still does not complete, it goes idle, but its task stays `running` and keeps its admission slot. The parent can
+still send guidance; this does not reset the limit. Shepard skips a reminder without spending it if another handler has
+already requested continuation or Pi reports pending input. That includes context-only notes, so the child can go idle
+with reminders left.
+
 Identity comes from the launch binding, never a caller destination. Permission requests are not Shepard questions. Human
 question waiting is domain state, separate from short registration/reply/cancel RPC calls. Observed cancellation or
 connection loss releases that wait; a cancelled registration caller does not cancel the library-owned RPC, and exact
