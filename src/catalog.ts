@@ -11,6 +11,7 @@ export interface AgentDefinition {
   description: string;
   model: string;
   tools: string[];
+  disabledExtensions: string[];
   instructions: string;
 }
 export interface WorkflowDefinition {
@@ -200,8 +201,14 @@ export class Catalog {
     if (!/^[^/\s]+\/.+/.test(data.model)) throw new Error("model must identify provider/id");
     if (!Array.isArray(data.tools) || !data.tools.every((v: unknown) => typeof v === "string"))
       throw new Error("tools must be an array of native Pi selection entries");
+    const { disabledExtensions = [] } = data;
+    if (
+      !Array.isArray(disabledExtensions) ||
+      !disabledExtensions.every((v: unknown) => typeof v === "string" && v.trim())
+    )
+      throw new Error("disabledExtensions must be an array of nonblank strings");
     this.checkModel(data.model);
-    return data;
+    return { ...data, disabledExtensions: disabledExtensions.map((v: string) => v.trim()) };
   }
   async workflow(name: string): Promise<WorkflowDefinition> {
     const path = join(this.home, "workflows", name, "workflow.mjs");

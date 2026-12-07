@@ -6,12 +6,17 @@ import { setTimeout as delay } from "node:timers/promises";
 import { createConnection, Server } from "node:net";
 import { once } from "node:events";
 import { dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { parseArgs } from "@earendil-works/pi-coding-agent";
 
 import { connect, type ChildMethods } from "../src/bridge.ts";
 import { childExtension } from "../src/child.ts";
 import { Herdr, type NativeAdapter } from "../src/herdr.ts";
 import { terminal, errorText, type TaskDetail, type TaskRecord } from "../src/types.ts";
 import {
+  agent,
+  shepardEntry,
   busyError,
   deferred,
   failOnceClose,
@@ -21,6 +26,7 @@ import {
   until,
   captureServer,
   mockPiPath,
+  testEnv,
 } from "./harness.ts";
 import { fixture, assertCompleted } from "./runtime-fixture.ts";
 
@@ -755,6 +761,7 @@ for (const candidate of ["silent", "disconnected"])
   });
 
 test("direct and workflow busy starts share admission but have independent panes, budgets and readiness waits", async (t) => {
+  testEnv(t, "PI_PACKAGE_DIR");
   const f = await fixture(t, { limit: 1 }),
     open = f.panes.open,
     inputs = new Map<string, Parameters<NativeAdapter["open"]>[0]>(),
@@ -762,6 +769,16 @@ test("direct and workflow busy starts share admission but have independent panes
     attempts = new Map<string, number[]>(),
     commands: string[][] = [],
     claims: string[] = [];
+  const source = "git:https://fixture:SYNTHETIC-CREDENTIAL-MARKER@example.invalid/org/package";
+  await fs.writeFile(
+    `${f.home}/agents/test.json`,
+    JSON.stringify({ ...agent, disabledExtensions: [source, source + "-missing"] }),
+  );
+  const inventory = t.mock.fn(async () => [
+    { path: shepardEntry, source },
+    { path: fileURLToPath(new URL("./harness.ts", import.meta.url)), source },
+    { path: "builtin:mcp" },
+  ]);
   let now = 0;
   t.mock.method(performance, "now", () => now);
   const timeout = t.mock.method(AbortSignal, "timeout", () => new AbortController().signal);
@@ -786,6 +803,8 @@ test("direct and workflow busy starts share admission but have independent panes
       return {};
     },
     { env: "1", pane: "parent:p1", workspace: "parent-workspace" },
+    undefined,
+    inventory,
   );
   t.mock.method(
     f.panes,
@@ -828,6 +847,20 @@ test("direct and workflow busy starts share admission but have independent panes
   assert.equal(f.runtime.summaries().length, 3, "exactly two assignments and one workflow");
   assert.equal(f.children.size, 2);
   assert.deepEqual(claims, ["busy-" + direct, "busy-" + nested]);
+  assert.equal(inventory.mock.callCount(), 2);
+  const notices = [
+    "test: disabledExtensions[0]: Shepard protocol entry is required",
+    "test: disabledExtensions[1]: unmatched",
+  ];
+  assert.deepEqual(f.diagnostics, [...notices, ...notices]);
+  for (const pane of claims) {
+    const starts = commands.filter((args) => args[0] === "agent" && args[6] === pane);
+    assert.deepEqual(starts[0], starts[1]);
+    const native = parseArgs(starts[0].slice(starts[0].indexOf("--") + 1));
+    assert.deepEqual(native.tools, ["read", "shepard_progress", "shepard_ask", "shepard_complete"]);
+    assert.equal(native.noExtensions, true);
+    assert.deepEqual(native.extensions, [shepardEntry, "builtin:mcp"]);
+  }
   assert.notEqual(f.bindings.get(direct)!.sessionId, f.bindings.get(nested)!.sessionId);
   assert.deepEqual(
     [...attempts.values()],
@@ -847,7 +880,11 @@ test("direct and workflow busy starts share admission but have independent panes
   assert.deepEqual(f.closed, []);
 });
 // Exercise the real adapter/Runtime boundary while controlling core's replies and the Pi bridge.
-async function coreRuntime(t: test.TestContext, options: Parameters<typeof fixture>[1] = {}) {
+async function coreRuntime(
+  t: test.TestContext,
+  options: Parameters<typeof fixture>[1] = {},
+  inventory?: ConstructorParameters<typeof Herdr>[3],
+) {
   await mockPiPath(t);
   const runs = new Map<
     string,
@@ -885,7 +922,7 @@ async function coreRuntime(t: test.TestContext, options: Parameters<typeof fixtu
       },
     });
   });
-  const herdr = new Herdr(tui, { terminal: "t1" }, core);
+  const herdr = new Herdr(tui, { terminal: "t1" }, core, inventory);
   t.mock.method(f.panes, "checkParent", herdr.checkParent.bind(herdr));
   t.mock.method(f.panes, "open", (...[input, owned]: Parameters<NativeAdapter["open"]>) => {
     inputs.set(input.binding.taskId, input);
@@ -894,6 +931,36 @@ async function coreRuntime(t: test.TestContext, options: Parameters<typeof fixtu
   t.after(() => assert.equal(tui.mock.callCount(), 0));
   return { ...f, runs, core };
 }
+
+test("excluding the permission provider does not dispatch or retry without exact-session readiness", async (t) => {
+  testEnv(t, "PI_PACKAGE_DIR");
+  const source = "npm:@gotgenes/pi-permission-system";
+  const f = await coreRuntime(t, { delay: true }, async () => [
+    { path: fileURLToPath(new URL("./harness.ts", import.meta.url)), source },
+  ]);
+  await fs.writeFile(`${f.home}/agents/test.json`, JSON.stringify({ ...agent, disabledExtensions: [source] }));
+  const deadline = new AbortController();
+  const timeout = t.mock.method(AbortSignal, "timeout", () => deadline.signal);
+  const id = await f.runtime.start("test", "never dispatch");
+  await until(() => f.children.has(id));
+  const { argv, env } = JSON.parse(f.core.mock.calls[0].arguments[2]).params;
+  const native = parseArgs(argv.slice(1));
+  assert.equal(native.noExtensions, true);
+  assert.deepEqual(native.extensions, [shepardEntry]);
+  assert.equal(env.PI_PERMISSION_DELEGATION_REQUIRED, "1");
+  const lookup = t.mock.method(f.permissions.get(id)!.provider, "getPermissionsService", () => undefined);
+  const child = f.children.get(id)!;
+  await child.emit("session_start");
+  f.runs.get(id)!.release();
+  await until(() => timeout.mock.callCount() > 0 && lookup.mock.callCount() > 0);
+  assert.equal(lookup.mock.calls[0].arguments[0], f.bindings.get(id)!.sessionId);
+  deadline.abort(new DOMException("Readiness expired", "TimeoutError"));
+  const task = await f.settled(id);
+  assert.ok(task.status === "failed");
+  assert.match(task.error, /initialization timed out/);
+  assert.deepEqual(child.messages, []);
+  assert.equal(f.core.mock.callCount(), 1);
+});
 
 async function dispatchedCoreChild(f: Awaited<ReturnType<typeof coreRuntime>>) {
   const id = await f.runtime.start("test", "core assignment");

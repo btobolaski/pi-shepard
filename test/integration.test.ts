@@ -3,17 +3,21 @@ import assert from "node:assert/strict";
 import fs, { mkdir, readFile, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { dirname, isAbsolute, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { pathToFileURL } from "node:url";
 
 import {
   createAgentSession,
+  DefaultPackageManager,
+  getPackageDir,
   parseArgs,
+  ProjectTrustStore,
   SessionManager,
   SettingsManager,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
+import { Catalog } from "../src/catalog.ts";
 import { Herdr, nativeTools, protocolTools } from "../src/herdr.ts";
 import { listen } from "../src/bridge.ts";
 import { permissionBinding, type DelegationService, type PermissionProvider } from "../src/permissions.ts";
@@ -24,12 +28,15 @@ import {
   fakePermissions,
   until,
   tempDir,
+  testEnv,
   mockPiPath,
   resources,
   binding,
   agent,
+  shepardEntry,
 } from "./harness.ts";
 
+const launchInput = { binding, agent, diagnostic: assert.fail };
 const managedParent = { env: "1", pane: "parent:p1", workspace: "parent-workspace" };
 const coreChild = { address: "t7", parent: "t1", state: "live", labels: { "shepard.task": binding.taskId } };
 
@@ -63,6 +70,7 @@ test("Herdr targets each parent workspace and owns distinct root panes", async (
     const childBinding = { ...launchBinding, taskId: binding.taskId + index, sessionId: binding.sessionId + index };
     await herdr.open(
       {
+        diagnostic: assert.fail,
         binding: childBinding,
         agent: {
           ...agent,
@@ -109,7 +117,7 @@ test("Herdr targets each parent workspace and owns distinct root panes", async (
         "--append-system-prompt",
         join(directory, childBinding.taskId + ".md"),
         "-e",
-        fileURLToPath(new URL("../src/index.ts", import.meta.url)),
+        shepardEntry,
       ],
     ]);
   }
@@ -142,7 +150,7 @@ for (const paneId of [undefined, "", 7])
       return { result: { root_pane: { pane_id: paneId }, pane: { pane_id: "not-the-root" } } };
     }, managedParent);
     await assert.rejects(
-      herdr.open({ binding, agent, cwd: ".", directory: await tempDir(t) }, (resource) => owned.push(resource.id)),
+      herdr.open({ ...launchInput, cwd: ".", directory: await tempDir(t) }, (resource) => owned.push(resource.id)),
       { message: "Herdr tab creation did not return result.root_pane.pane_id" },
     );
     assert.deepEqual(owned, []);
@@ -172,7 +180,7 @@ for (const [failure, native, diagnostic] of [
         return { result: { root_pane: { pane_id: "owned-root" } } };
       }, managedParent);
       await assert.rejects(
-        herdr.open({ binding, agent, cwd: ".", directory: await tempDir(t) }, (resource) => owned.push(resource.id)),
+        herdr.open({ ...launchInput, cwd: ".", directory: await tempDir(t) }, (resource) => owned.push(resource.id)),
         (actual: Error) => {
           if (!diagnostic) return actual === error;
           assert.match(actual.message, diagnostic);
@@ -226,7 +234,7 @@ for (const [label, error, retry] of [
       if (++starts === 1) throw error;
       return {};
     }, managedParent);
-    const opening = herdr.open({ binding, agent, cwd: ".", directory: await tempDir(t) }, () => {});
+    const opening = herdr.open({ ...launchInput, cwd: ".", directory: await tempDir(t) }, () => {});
     if (retry) await opening;
     else await assert.rejects(opening, (actual) => actual === error);
     assert.equal(starts, retry ? 2 : 1);
@@ -282,7 +290,7 @@ for (const scenario of [
       });
       throw lastBusy;
     }, managedParent);
-    const opening = herdr.open({ binding, agent, cwd: ".", directory }, (resource) => owned.push(resource.id));
+    const opening = herdr.open({ ...launchInput, cwd: ".", directory }, (resource) => owned.push(resource.id));
     const checked = scenario.success
       ? opening
       : assert.rejects(opening, (error: Error) => {
@@ -310,19 +318,19 @@ for (const scenario of [
     await herdr.close({ kind: "pane", id: owned[0], open: true }, binding.taskId);
     assert.deepEqual(commands.at(-1), ["pane", "close", "owned-root"]);
   });
-for (const when of ["before acquisition", "at ownership"])
+for (const when of ["during acquisition", "at ownership"])
   test("Herdr claims the pane but never starts after cancellation " + when, async (t) => {
     const controller = new AbortController(),
       reason = new Error("startup cancelled"),
       commands: string[][] = [],
       owned: string[] = [];
-    if (when === "before acquisition") controller.abort(reason);
     const herdr = new Herdr(async (args) => {
       commands.push(args);
+      if (when === "during acquisition") controller.abort(reason);
       return { result: { root_pane: { pane_id: "owned-root" } } };
     }, managedParent);
     await assert.rejects(
-      herdr.open({ binding, agent, cwd: ".", directory: await tempDir(t), signal: controller.signal }, (resource) => {
+      herdr.open({ ...launchInput, cwd: ".", directory: await tempDir(t), signal: controller.signal }, (resource) => {
         owned.push(resource.id);
         if (when === "at ownership") controller.abort(reason);
       }),
@@ -334,6 +342,132 @@ for (const when of ["before acquisition", "at ownership"])
       [["tab", "create"]],
     );
   });
+test("a pre-aborted snapshot never starts discovery or creates a task directory", async (t) => {
+  const directory = join(await tempDir(t), "never-created");
+  const abort = new Error("already cancelled");
+  const unexpected = async () => assert.fail("unexpected discovery or handoff");
+  const herdr = new Herdr(unexpected, managedParent, undefined, unexpected);
+  await assert.rejects(
+    herdr.open(
+      {
+        ...launchInput,
+        agent: { ...agent, disabledExtensions: ["missing"] },
+        cwd: ".",
+        directory,
+        signal: AbortSignal.abort(abort),
+      },
+      () => assert.fail("unexpected ownership"),
+    ),
+    (error) => error === abort,
+  );
+  await assert.rejects(stat(directory), { code: "ENOENT" });
+});
+
+for (const when of ["during discovery", "between notices", "after last notice"])
+  test("snapshot cancellation " + when + " never creates a tab", async (t) => {
+    const directory = join(await tempDir(t), "child"),
+      entered = deferred(t),
+      pending = deferred(t);
+    const controller = new AbortController(),
+      reason = new Error("snapshot cancelled");
+    const command = t.mock.fn(async () => assert.fail("unexpected native handoff"));
+    const herdr = new Herdr(command, managedParent, undefined, async () => {
+      entered.release();
+      await pending.gate;
+      return [];
+    });
+    testEnv(t, "PI_PACKAGE_DIR");
+    const diagnostic = t.mock.fn(() => controller.abort(reason));
+    const opening = herdr.open(
+      {
+        binding,
+        directory,
+        cwd: directory,
+        agent: { ...agent, disabledExtensions: when === "between notices" ? ["missing", "also-missing"] : ["missing"] },
+        diagnostic,
+        signal: controller.signal,
+      },
+      () => assert.fail("unexpected ownership"),
+    );
+    await entered.gate;
+    if (when === "during discovery") controller.abort(reason);
+    pending.release();
+    await assert.rejects(opening, (error) => error === reason);
+    assert.equal(diagnostic.mock.callCount(), when === "during discovery" ? 0 : 1);
+    assert.equal(command.mock.callCount(), 0);
+    await assert.rejects(stat(directory), { code: "ENOENT" });
+  });
+
+for (const phase of ["realpath", "stat", "mkdir"] as const)
+  test("cancellation joins pending " + phase + " without starting later file checks", async (t) => {
+    const directory = await tempDir(t),
+      a = join(directory, "a.ts"),
+      b = join(directory, "b.ts");
+    await writeFile(a, "");
+    await writeFile(b, "");
+    testEnv(t, "PI_PACKAGE_DIR");
+    const entered = deferred(t),
+      held = deferred(t),
+      controller = new AbortController();
+    const reason = new Error("cancel preparation"),
+      checks: string[] = [];
+    const originalStat = fs.stat,
+      originalRealpath = fs.realpath,
+      originalMkdir = fs.mkdir;
+    const heldPath = phase === "stat" ? await originalRealpath(a) : phase === "mkdir" ? directory : a;
+    const check = async (kind: string, path: string) => {
+      checks.push(`${kind}:${path}`);
+      if (kind === phase && path === heldPath) {
+        entered.release();
+        await held.gate;
+      }
+    };
+    const rp = t.mock.method(fs, "realpath", async (path: string) => {
+      await check("realpath", path);
+      return originalRealpath(path);
+    });
+    const st = t.mock.method(fs, "stat", async (path: string, options?: Parameters<typeof fs.stat>[1]) => {
+      await check("stat", path);
+      return originalStat(path, options);
+    });
+    const mk = t.mock.method(fs, "mkdir", async (path: string, options: Parameters<typeof fs.mkdir>[1]) => {
+      await check("mkdir", path);
+      return originalMkdir(path, options);
+    });
+    syncBuiltinESMExports();
+    const command = t.mock.fn(async () => assert.fail("unexpected handoff"));
+    try {
+      const herdr = new Herdr(command, managedParent, undefined, async () =>
+        [shepardEntry, a, b, "builtin:mcp"].map((path) => ({ path })),
+      );
+      const opening = herdr.open(
+        {
+          ...launchInput,
+          directory,
+          cwd: directory,
+          agent: { ...agent, disabledExtensions: ["builtin:mcp"] },
+          signal: controller.signal,
+        },
+        () => assert.fail("unexpected ownership"),
+      );
+      await entered.gate;
+      assert.equal(checks.filter((s) => s === `realpath:${shepardEntry}`).length, 1);
+      const before = [...checks];
+      controller.abort(reason);
+      held.release();
+      await assert.rejects(opening, (e) => e === reason);
+      assert.deepEqual(checks, before);
+      assert.equal(command.mock.callCount(), 0);
+    } finally {
+      held.release();
+      rp.mock.restore();
+      st.mock.restore();
+      mk.mock.restore();
+      syncBuiltinESMExports();
+    }
+    await assert.rejects(stat(join(directory, binding.taskId + ".md")), { code: "ENOENT" });
+  });
+
 for (const result of ["pending delay", "outstanding busy", "outstanding non-busy"])
   test("Herdr cancellation preserves reason and joins " + result, async (t) => {
     const directory = await tempDir(t),
@@ -353,7 +487,7 @@ for (const result of ["pending delay", "outstanding busy", "outstanding non-busy
       if (result !== "pending delay") await command.gate;
       throw failure;
     }, managedParent);
-    const opening = herdr.open({ binding, agent, cwd: ".", directory, signal: controller.signal }, () => {});
+    const opening = herdr.open({ ...launchInput, cwd: ".", directory, signal: controller.signal }, () => {});
     const checked = assert
       .rejects(opening, (error) => error === (result === "outstanding non-busy" ? failure : reason))
       .then(() => {
@@ -386,7 +520,7 @@ test("Herdr open rejects an invalid parent even without preflight", async (t) =>
   const command = t.mock.fn(async () => ({}));
   const herdr = new Herdr(command, { ...managedParent, workspace: "" });
   await assert.rejects(
-    herdr.open({ binding, agent, cwd: ".", directory }, () => assert.fail("unexpected ownership")),
+    herdr.open({ ...launchInput, cwd: ".", directory }, () => assert.fail("unexpected ownership")),
     /HERDR_WORKSPACE_ID/,
   );
   assert.equal(command.mock.callCount(), 0);
@@ -399,6 +533,520 @@ async function launchFixture(t: test.TestContext, prepend?: string[]) {
     tui: t.mock.fn(async () => ({ result: { root_pane: { pane_id: "p9" } } })),
   };
 }
+async function inventoryFixture(t: test.TestContext) {
+  const { directory, tui } = await launchFixture(t);
+  const user = join(directory, "user"),
+    cwd = join(directory, "project");
+  await mkdir(user);
+  await mkdir(join(cwd, ".pi/extensions"), { recursive: true });
+  new ProjectTrustStore(user).set(cwd, true);
+  const project = join(cwd, ".pi/extensions/project.ts");
+  await writeFile(project, "export default () => {};");
+  testEnv(t, "PI_PACKAGE_DIR");
+  testEnv(t, "PI_OFFLINE");
+  testEnv(t, "PI_CODING_AGENT_DIR", user);
+  const core = t.mock.fn(async (_program: string, _args: string[], _input: string) =>
+    JSON.stringify({ jsonrpc: "2.0", id: 1, result: coreChild }),
+  );
+  const herdr = new Herdr(tui, { terminal: "t1" }, core);
+  const diagnostics: string[] = [];
+  const catalog = new Catalog(user, () => {});
+  await mkdir(join(user, "agents"));
+  const launch = async (disabledExtensions?: string[]) => {
+    await writeFile(join(user, "agents/test.json"), JSON.stringify({ ...agent, disabledExtensions }));
+    await herdr.open(
+      { binding, agent: await catalog.agent("test"), cwd, directory, diagnostic: (s) => diagnostics.push(s) },
+      () => {},
+    );
+    return parseArgs(JSON.parse(core.mock.calls.at(-1)!.arguments[2]).params.argv.slice(1));
+  };
+  return { user, cwd, project, settings: join(user, "settings.json"), core, diagnostics, launch };
+}
+
+// Snapshot argv prefers the canonical file. Keep the original TMPDIR spelling in the inventory and selectors.
+const expectedEntries = (...paths: string[]) =>
+  Promise.all(paths.map((p) => (p.startsWith("builtin:") ? p : fs.realpath(p))));
+
+test("snapshot resolves user filters before trusted project overrides", async (t) => {
+  const { user, cwd, settings, launch, diagnostics } = await inventoryFixture(t);
+  const pkg = join(user, "pkg"),
+    excluded = join(user, "exclude.ts"),
+    disabled = join(user, "disabled.ts");
+  await mkdir(pkg);
+  for (const path of [excluded, disabled, join(pkg, "keep.ts"), join(pkg, "sibling.ts")])
+    await writeFile(path, "export default () => {};");
+  await writeFile(join(pkg, "package.json"), JSON.stringify({ pi: { extensions: ["keep.ts", "sibling.ts"] } }));
+  await writeFile(
+    settings,
+    JSON.stringify({
+      extensions: [excluded, disabled, "-" + disabled, "+builtin:mcp"],
+      packages: [{ source: pkg, extensions: ["keep.ts"] }],
+    }),
+  );
+  await writeFile(join(cwd, ".pi/settings.json"), JSON.stringify({ extensions: ["-builtin:mcp"] }));
+  const snapshot = await launch([excluded]);
+  assert.equal(snapshot.noExtensions, true);
+  assert.ok(snapshot.extensions!.includes("builtin:mcp"));
+  assert.deepEqual(
+    snapshot.extensions!.filter((s) => !s.startsWith("builtin:")),
+    await expectedEntries(shepardEntry, join(pkg, "keep.ts")),
+  );
+  for (const list of [undefined, []]) {
+    const ordinary = await launch(list);
+    assert.equal(ordinary.noExtensions, undefined);
+    assert.deepEqual(ordinary.extensions, [shepardEntry]);
+  }
+  assert.deepEqual(diagnostics, []);
+});
+
+test("an exact selector excludes a real package by its trimmed settings source", async (t) => {
+  const f = await inventoryFixture(t),
+    pkg = join(f.user, "pkg");
+  await mkdir(pkg);
+  await writeFile(join(pkg, "entry.ts"), "export default () => {};");
+  await writeFile(join(pkg, "package.json"), JSON.stringify({ pi: { extensions: ["entry.ts"] } }));
+  await writeFile(f.settings, JSON.stringify({ packages: ["  ./pkg  "] }));
+  const snapshot = await f.launch([" ./pkg "]);
+  assert.deepEqual(
+    snapshot.extensions!.filter((s) => !s.startsWith("builtin:")),
+    [shepardEntry],
+  );
+  assert.deepEqual(f.diagnostics, []);
+});
+
+test("Pi resolves uppercase URL schemes as local packages, not GitHub repositories", async (t) => {
+  const f = await inventoryFixture(t),
+    repo = "example/repo.ts";
+  const sources = [`HTTPS://github.com/${repo}`, `SSH://git@github.com/${repo}`, `GIT://github.com/${repo}`];
+  const files = sources.map((source) => join(f.user, source));
+  for (const file of files) {
+    await mkdir(dirname(file), { recursive: true });
+    await writeFile(file, "export default () => {};");
+  }
+  await writeFile(f.settings, JSON.stringify({ packages: sources }));
+  const argv = await f.launch([repo]);
+  assert.deepEqual(
+    argv.extensions!.filter((p) => !p.startsWith("builtin:")).sort(),
+    (await expectedEntries(shepardEntry, ...files)).sort(),
+  );
+  assert.equal(f.diagnostics.length, 1);
+  assert.match(f.diagnostics[0], /unmatched/);
+});
+
+test("Pi reload retains launched membership; a new launch picks up newly enabled entries", async (t) => {
+  const f = await inventoryFixture(t);
+  const first = join(f.user, "one.ts"),
+    next = join(f.user, "two.ts");
+  for (const path of [first, next]) await writeFile(path, "export default () => {};");
+  const enable = (...paths: string[]) => writeFile(f.settings, JSON.stringify({ extensions: paths }));
+  const { builtInExtensions } = await import(pathToFileURL(join(getPackageDir(), "dist/extensions/index.js")).href);
+  const load = async () => {
+    const argv = await f.launch(["builtin:mcp"]);
+    return resources(f.cwd, {
+      extensionFactories: builtInExtensions,
+      agentDir: f.user,
+      settingsManager: SettingsManager.create(f.cwd, f.user, { projectTrusted: true }),
+      noExtensions: argv.noExtensions,
+      additionalExtensionPaths: argv.extensions,
+    });
+  };
+  const paths = (loader: Awaited<ReturnType<typeof load>>) => {
+    const { extensions, errors } = loader.getExtensions();
+    assert.deepEqual(errors, []);
+    return extensions.map((e) => e.path).filter((path) => !path.startsWith("builtin:"));
+  };
+  await enable(first);
+  const original = await load();
+  const initial = await expectedEntries(shepardEntry, first);
+  assert.deepEqual(paths(original), initial);
+  await enable(first, next);
+  await original.reload();
+  assert.deepEqual(paths(original), initial);
+  assert.deepEqual(paths(await load()), await expectedEntries(shepardEntry, first, next));
+});
+
+const missing = "git:github.com/example/missing@v1";
+test("a successful offline skip still launches the snapshot", async (t) => {
+  const f = await inventoryFixture(t);
+  await writeFile(f.settings, JSON.stringify({ packages: [missing] }));
+  process.env.PI_OFFLINE = "1";
+  const snapshot = await f.launch([missing]);
+  assert.equal(snapshot.noExtensions, true);
+  assert.ok(snapshot.extensions!.includes("builtin:mcp"));
+  assert.ok(!snapshot.extensions!.includes(f.project));
+  assert.equal(f.diagnostics.length, 1);
+  assert.match(f.diagnostics[0], /test.*disabledExtensions\[0\].*unmatched/);
+});
+
+for (const [label, settings, error] of [
+  ["missing source", JSON.stringify({ packages: [missing] }), /Missing Pi package source/],
+  ["malformed settings", "{", /settings\.json.*invalid Pi settings JSON/],
+  ["locked settings", "{}", /settings\.json.*cannot load Pi settings \(ELOCKED\)/],
+  ["missing registry", "{}", /Unsupported Pi built-in registry: .*absent-sdk/],
+] as const)
+  test("snapshot stops before native launch: " + label, async (t) => {
+    const f = await inventoryFixture(t);
+    await writeFile(f.settings, settings);
+    if (label === "locked settings") await mkdir(f.settings + ".lock");
+    if (label === "missing registry") process.env.PI_PACKAGE_DIR = join(f.user, "absent-sdk");
+    await assert.rejects(f.launch([missing]), error);
+    assert.equal(f.core.mock.callCount(), 0);
+    assert.deepEqual(f.diagnostics, []);
+  });
+
+test("unexpected resolver errors do not echo private SDK details", async (t) => {
+  const f = await inventoryFixture(t);
+  let code = "SYNTHETIC-MARKER";
+  t.mock.method(DefaultPackageManager.prototype, "resolve", async () => {
+    throw Object.assign(new Error("private SYNTHETIC-MARKER"), { code });
+  });
+  for (const [reported, expected] of [
+    ["SYNTHETIC-MARKER", ""],
+    ["EACCES", " (EACCES)"],
+  ]) {
+    code = reported;
+    await assert.rejects(f.launch([missing]), {
+      message: `Pi extension inventory resolution failed${expected}; check package sources in user settings`,
+    });
+  }
+  assert.equal(f.core.mock.callCount(), 0);
+});
+
+test("snapshot rejects an invalid SDK built-in name", async (t) => {
+  const f = await inventoryFixture(t);
+  process.env.PI_PACKAGE_DIR = f.user;
+  await mkdir(join(f.user, "dist/extensions"), { recursive: true });
+  await writeFile(join(f.user, "dist/extensions/index.js"), 'export const builtInExtensions = [{name:" "}];');
+  await assert.rejects(f.launch([missing]), /Unsupported Pi built-in registry: invalid built-in name/);
+  assert.equal(f.core.mock.callCount(), 0);
+});
+
+test("native discovery never consults the snapshot registry", async (t) => {
+  const f = await inventoryFixture(t);
+  process.env.PI_PACKAGE_DIR = join(f.user, "absent-sdk");
+  const ordinary = await f.launch([]);
+  assert.equal(ordinary.noExtensions, undefined);
+  assert.deepEqual(ordinary.extensions, [shepardEntry]);
+});
+
+type TestEntries = { path: string; source?: string }[];
+function tuiSnapshot(t: test.TestContext, directory: string, Adapter = Herdr) {
+  testEnv(t, "PI_PACKAGE_DIR");
+  let entries: TestEntries;
+  const tui = t.mock.fn(async (_args: string[]) => ({ result: { root_pane: { pane_id: "p9" } } }));
+  const herdr = new Adapter(tui, managedParent, undefined, async () => entries);
+  return {
+    tui,
+    launch: async (inventory: TestEntries, disabledExtensions: string[]) => {
+      entries = inventory;
+      const diagnostics: string[] = [];
+      await herdr.open(
+        {
+          binding,
+          agent: { ...agent, disabledExtensions },
+          cwd: directory,
+          directory,
+          diagnostic: (s) => diagnostics.push(s),
+        },
+        () => {},
+      );
+      const argv = tui.mock.calls.at(-1)!.arguments[0];
+      return { native: parseArgs(argv.slice(argv.indexOf("--") + 1)), diagnostics };
+    },
+  };
+}
+
+test("unrelated selectors and non-Git sources work without the SDK Git parser", async (t) => {
+  const directory = await tempDir(t),
+    { launch } = tuiSnapshot(t, directory);
+  const withoutGit = join(directory, "without-git");
+  await mkdir(join(withoutGit, "dist/utils"), { recursive: true });
+  await symlink(join(getPackageDir(), "dist/utils/paths.js"), join(withoutGit, "dist/utils/paths.js"));
+  process.env.PI_PACKAGE_DIR = withoutGit;
+  const path = join(directory, "entry.ts"),
+    source = "git:github.com/org/repo@v1",
+    builtin = "builtin:mcp";
+  await writeFile(path, "");
+  for (const selector of [builtin, path, source]) {
+    const { native, diagnostics } = await launch([{ path, source }, { path: builtin }], [selector]);
+    assert.deepEqual(native.extensions, await expectedEntries(shepardEntry, selector === builtin ? path : builtin));
+    assert.deepEqual(diagnostics, []);
+  }
+  for (const nonGit of ["npm:package", "GIT:github.com/org/repo"]) {
+    const miss = await launch([{ path, source: nonGit }], ["org/repo"]);
+    assert.deepEqual(miss.native.extensions, await expectedEntries(shepardEntry, path));
+    assert.match(miss.diagnostics[0], /unmatched/);
+  }
+});
+
+for (const [label, selector, error] of [
+  ["missing Git parser", "org/repo", /cannot load dist\/utils\/git\.js for parseGitUrl/],
+  ["invalid Git parser", "org/repo", /does not export parseGitUrl/],
+  ["missing path normalizer", "builtin:mcp", /cannot load dist\/utils\/paths\.js for normalizePath/],
+] as const)
+  test("snapshot stops before native launch: " + label, async (t) => {
+    const directory = await tempDir(t),
+      { launch, tui } = tuiSnapshot(t, directory);
+    process.env.PI_PACKAGE_DIR = directory;
+    if (label === "invalid Git parser") {
+      await mkdir(join(directory, "dist/utils"), { recursive: true });
+      await writeFile(join(directory, "dist/utils/git.js"), "export const parseGitUrl = null;");
+    }
+    await assert.rejects(launch([{ path: shepardEntry, source: "git:github.com/org/repo" }], [selector]), error);
+    assert.equal(tui.mock.callCount(), 0);
+  });
+
+test("snapshot matches source, file, builtin and GitHub repository before deduplication", async (t) => {
+  const directory = await tempDir(t),
+    { launch } = tuiSnapshot(t, directory);
+  const first = join(directory, "one.ts"),
+    second = join(directory, "two.ts"),
+    link = join(directory, "protocol.ts");
+  await writeFile(first, "");
+  await writeFile(second, "");
+  await symlink(shepardEntry, link);
+  const pinned = "git:github.com/btobolaski/pi-ask-user@mine-0.17",
+    repo = "btobolaski/pi-ask-user",
+    builtin = "builtin:mcp";
+  const cases: [string, string[], string[], ("required" | "unmatched")?, boolean?][] = [
+    [pinned, [pinned], [builtin]],
+    [pinned, [first], [second, builtin]],
+    [pinned, [builtin], [first, second]],
+    [pinned, [shepardEntry], [first, second, builtin], "required"],
+    [pinned, [link], [first, second, builtin], "required", true],
+    [pinned, [repo], [builtin], "required", true],
+    [pinned.replace("pi-ask-user", "Pi-Ask-User"), ["BTOBOLASKI/pi-ask-user"], [builtin]],
+    [`git:github.com/${repo}/sub@v1`, [repo + "/sub"], [first, second, builtin], "unmatched"],
+  ];
+  for (const source of [
+    pinned,
+    `git:git@github.com:${repo}.git@topic/ref`,
+    `ssh://git@GITHUB.COM/${repo}.git`,
+    `ssh://git@ssh.github.com:443/${repo}.git`,
+    `ssh://git@github.com./${repo}.git`,
+    `ssh://git@ssh.github.com:443/${repo.replace("pi-ask", "%70i-ask")}.git`,
+    `git://github.com/${repo}`,
+    `https://github.com/${repo}.git@v2`,
+    `https://www.github.com/${repo}/tree/v1`,
+    `https://github.com./${repo}/tree/v1`,
+  ])
+    cases.push([source, [repo, repo], [builtin]]);
+  for (const source of [
+    `https://gitlab.com/${repo}`,
+    `ssh://git@ssh.github.com.example:443/${repo}.git`,
+    `ssh://git@other.github.com:443/${repo}.git`,
+    `ssh://git@github.com/${repo.replace("/", "%2F")}.git`,
+    `https://github.com/${repo.replace("pi-ask", "%2570i-ask")}.git`,
+    `git:github.com.example/${repo}`,
+    pinned.replace("user@", "users@"),
+  ])
+    cases.push([source, [repo], [first, second, builtin], "unmatched"]);
+  for (const [source, selectors, remaining, notice, discovered] of cases) {
+    const records: TestEntries = [...(discovered ? [link] : []), first, second].map((path) => ({ path, source }));
+    const { native, diagnostics } = await launch([...records, { path: builtin }], selectors);
+    assert.equal(native.noExtensions, true);
+    assert.deepEqual(native.extensions, await expectedEntries(shepardEntry, ...remaining), source);
+    assert.equal(diagnostics.length, notice ? 1 : 0, source);
+    if (notice) {
+      assert.ok(diagnostics[0].includes(`${agent.name}: disabledExtensions[0]`));
+      assert.match(diagnostics[0], new RegExp(notice));
+      if (notice === "required") assert.doesNotMatch(diagnostics[0], /unmatched/);
+    }
+  }
+});
+
+test("hard-linked Shepard is required once; an independent copy stays optional", async (t) => {
+  // Keep this installation and its hard link on one filesystem, even when TMPDIR is a separate mount.
+  const directory = await fs.realpath(await tempDir(t));
+  const src = join(directory, "src"),
+    required = join(src, "index.ts"),
+    alias = join(src, "alias.ts"),
+    sibling = join(src, "copy.ts");
+  await fs.cp(dirname(shepardEntry), src, { recursive: true });
+  await symlink(join(dirname(shepardEntry), "../node_modules"), join(directory, "node_modules"));
+  await fs.link(required, alias);
+  await fs.copyFile(required, sibling);
+  const { Herdr: Adapter } = await import(pathToFileURL(join(src, "herdr.ts")).href);
+  const { launch } = tuiSnapshot(t, directory, Adapter);
+  const source = "git:https://fixture:SYNTHETIC-CREDENTIAL-MARKER@example.invalid/org/package";
+  const entries = [{ path: alias, source }, { path: sibling, source }, { path: "builtin:mcp" }];
+  const retained = await launch(entries, ["builtin:mcp"]);
+  assert.deepEqual(retained.native.extensions, [required, sibling]);
+  assert.deepEqual(retained.diagnostics, []);
+  const excluded = await launch(entries, [source]);
+  assert.deepEqual(excluded.native.extensions, [required, "builtin:mcp"]);
+  assert.deepEqual(excluded.diagnostics, [`${agent.name}: disabledExtensions[0]: Shepard protocol entry is required`]);
+});
+
+test("a protocol hard link outside an unsafe installation is not a launch path", async (t) => {
+  const directory = await fs.realpath(await tempDir(t)),
+    src = join(directory, "unsafe\u00a0src"),
+    outside = join(directory, "outside.ts"),
+    safe = join(directory, "safe");
+  await fs.cp(dirname(shepardEntry), src, { recursive: true });
+  await symlink(join(dirname(shepardEntry), "../node_modules"), join(directory, "node_modules"));
+  await fs.link(join(src, "index.ts"), outside);
+  const { Herdr: Adapter } = await import(pathToFileURL(join(src, "herdr.ts")).href);
+  const { launch, tui } = tuiSnapshot(t, directory, Adapter);
+  await assert.rejects(launch([{ path: outside }], [outside]), /would normalize/);
+  assert.equal(tui.mock.callCount(), 0);
+  await symlink(src, safe);
+  const { native, diagnostics } = await launch([{ path: outside }, { path: join(safe, "index.ts") }], [outside]);
+  assert.match(diagnostics.join(""), /required/);
+  testEnv(t, "SHEPARD_BINDING", JSON.stringify(binding));
+  const { extensions, errors } = (
+    await resources(directory, { additionalExtensionPaths: native.extensions })
+  ).getExtensions();
+  assert.deepEqual(errors, []);
+  assert.deepEqual(
+    extensions.map((e) => [e.resolvedPath, e.tools.has("shepard_complete")]),
+    [[join(safe, "index.ts"), true]],
+  );
+});
+
+test("adding a shorthand never broadens an exact package-source match", async (t) => {
+  const directory = await tempDir(t),
+    { launch } = tuiSnapshot(t, directory);
+  const local = join(directory, "local.ts"),
+    github = join(directory, "github.ts");
+  await writeFile(local, "");
+  await writeFile(github, "");
+  // Kelvin sign case-folds to ASCII k, but this local source is not a GitHub shorthand.
+  for (const [exact, other] of [
+    ["K-org/repo", "git:github.com/k-org/repo"],
+    ["ssh://git@github.com/org/repo.git", "ssh://git@github.com./org/%72epo.git"],
+  ]) {
+    const entries = [
+      { path: local, source: exact },
+      { path: github, source: other },
+    ];
+    for (const selectors of [[exact], [exact, "other/missing"]]) {
+      const { native, diagnostics } = await launch(entries, selectors);
+      assert.deepEqual(native.extensions, [shepardEntry, await fs.realpath(github)]);
+      assert.equal(diagnostics.length, selectors.length - 1);
+    }
+  }
+});
+
+for (const [unsafe, kind] of [
+  ["alias", "file"],
+  ["target", "file"],
+  ["target", "directory"],
+])
+  test(`SDK imports the intended factory with an unsafe ${kind} ${unsafe}`, async (t) => {
+    const directory = await fs.realpath(await tempDir(t)),
+      { launch } = tuiSnapshot(t, directory);
+    const odd = join(directory, "two\u00a0words.ts"),
+      safe = join(directory, "retained.ts");
+    const [alias, retained] = unsafe === "alias" ? [odd, safe] : [safe, odd];
+    const neighbor = join(directory, "two words.ts");
+    const entry = (path: string) => (kind === "directory" ? join(path, "index.ts") : path);
+    for (const [path, name] of [
+      [retained, "retained"],
+      [neighbor, "neighbor"],
+    ]) {
+      if (kind === "directory") await mkdir(path);
+      await writeFile(entry(path), `export default pi => pi.registerCommand("${name}", {handler: async () => {}});`);
+    }
+    await symlink(retained, alias);
+    const { native } = await launch([{ path: alias }, { path: neighbor }], [neighbor]);
+    const loader = await resources(directory, {
+      noExtensions: native.noExtensions,
+      additionalExtensionPaths: native.extensions,
+    });
+    const { errors, extensions } = loader.getExtensions();
+    assert.deepEqual(errors, []);
+    assert.equal(extensions.filter((e) => e.resolvedPath === shepardEntry).length, 1);
+    assert.deepEqual(
+      extensions.filter((e) => e.commands.has("retained")).map((e) => e.resolvedPath),
+      [entry(safe)],
+    );
+    assert.ok(extensions.every((e) => !e.commands.has("neighbor")));
+  });
+
+for (const [layout, chosen] of [
+  ["ambient Jiti alias", "index.js"],
+  ["explicit main", "factory.js"],
+  ["TypeScript index", "index.ts"],
+  ["competing indexes", "index.js"],
+  ["extensionless main with BOM", "factory.js"],
+  ["auto-discovered nested directory", "factory.js"],
+] as const)
+  test("snapshot and native Pi load the same directory factory: " + layout, async (t) => {
+    const f = await inventoryFixture(t);
+    const pkg =
+      layout === "auto-discovered nested directory" ? join(f.user, "extensions/outer/nested") : join(f.user, "pkg");
+    await mkdir(pkg, { recursive: true });
+    if (layout === "auto-discovered nested directory")
+      await writeFile(join(dirname(pkg), "package.json"), JSON.stringify({ pi: { extensions: ["nested"] } }));
+    else await writeFile(f.settings, JSON.stringify({ packages: [pkg] }));
+    await writeFile(
+      join(pkg, "package.json"),
+      layout === "extensionless main with BOM"
+        ? '\uFEFF{"main":"factory"}'
+        : JSON.stringify(chosen === "factory.js" ? { main: chosen } : {}),
+    );
+    const imported = join(f.user, "imported");
+    const command = (file: string) => "chosen-" + (file === "index.js" ? "js" : file);
+    if (layout === "ambient Jiti alias") {
+      const redirect = join(f.user, "redirect");
+      await mkdir(redirect);
+      await writeFile(join(redirect, "package.json"), '{"main":"main.js"}');
+      await writeFile(
+        join(redirect, "main.js"),
+        `export default pi => pi.registerCommand("chosen-main", {handler: async () => {}});`,
+      );
+      testEnv(t, "JITI_ALIAS", JSON.stringify({ [pkg]: redirect }));
+    }
+    for (const file of layout === "competing indexes" ? [chosen, "index.ts"] : [chosen])
+      await writeFile(
+        join(pkg, file),
+        `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(imported)}, "");
+         export default pi => pi.registerCommand("${command(file)}", {handler: async () => {}});`,
+      );
+
+    const { builtInExtensions } = await import(pathToFileURL(join(getPackageDir(), "dist/extensions/index.js")).href);
+    const argv = await f.launch(["builtin:mcp"]);
+    await assert.rejects(stat(imported), { code: "ENOENT" });
+    for (const args of [
+      { noExtensions: false },
+      { noExtensions: argv.noExtensions, additionalExtensionPaths: argv.extensions },
+    ]) {
+      const loader = await resources(f.cwd, {
+        agentDir: f.user,
+        settingsManager: SettingsManager.create(f.cwd, f.user, { projectTrusted: false }),
+        extensionFactories: builtInExtensions,
+        ...args,
+      });
+      const { errors, extensions } = loader.getExtensions();
+      assert.deepEqual(errors, []);
+      assert.deepEqual(
+        extensions.flatMap((e) => [...e.commands.keys()]).filter((c) => c.startsWith("chosen-")),
+        [command(chosen)],
+      );
+    }
+    assert.deepEqual(
+      argv.extensions!.filter((p) => !p.startsWith("builtin:")),
+      await expectedEntries(shepardEntry, join(pkg, chosen)),
+    );
+  });
+
+test("unrepresentable snapshot entries never reach Herdr", async (t) => {
+  const directory = await tempDir(t),
+    { launch, tui } = tuiSnapshot(t, directory);
+  const trailing = join(directory, "entry.ts "),
+    unicode = join(directory, "two\u202fwords.ts");
+  for (const path of [trailing, unicode]) await writeFile(path, "");
+  for (const [path, error] of [
+    [trailing, /would normalize/],
+    [unicode, /would normalize/],
+    ["relative.ts", /absolute Pi extension entry/],
+    [directory, /concrete entry file/],
+  ] as const)
+    await assert.rejects(launch([{ path }], ["other"]), error);
+  assert.equal(tui.mock.callCount(), 0);
+});
+
 for (const [label, caller, host] of [
   ["core only", { terminal: "t1" }, "core"],
   ["TUI only", managedParent, "tui"],
@@ -440,7 +1088,7 @@ for (const [label, caller, host] of [
             "--append-system-prompt",
             join(directory, binding.taskId + ".md"),
             "-e",
-            fileURLToPath(new URL("../src/index.ts", import.meta.url)),
+            shepardEntry,
           ],
           cwd: "/project space",
           parent: "terminal" in caller ? caller.terminal : undefined,
@@ -458,7 +1106,7 @@ for (const [label, caller, host] of [
     const herdr = new Herdr(tui, caller, core);
     const owned: unknown[] = [];
     const open = () =>
-      herdr.open({ binding, agent, cwd: "/project space", directory }, (resource) => owned.push(resource));
+      herdr.open({ ...launchInput, cwd: "/project space", directory }, (resource) => owned.push(resource));
     if (host === "invalid") {
       assert.throws(() => herdr.checkParent(), /HC_TERMINAL_ID.*HERDR_WORKSPACE_ID/);
       await assert.rejects(open(), /HC_TERMINAL_ID.*HERDR_WORKSPACE_ID/);
@@ -482,7 +1130,7 @@ test("core does not run a terminal after cancellation before native handoff", as
   const herdr = new Herdr(tui, { terminal: "t1" }, core);
   const reason = new Error("cancel before handoff");
   await assert.rejects(
-    herdr.open({ binding, agent, cwd: ".", directory, signal: AbortSignal.abort(reason) }, () =>
+    herdr.open({ ...launchInput, cwd: ".", directory, signal: AbortSignal.abort(reason) }, () =>
       assert.fail("unexpected ownership"),
     ),
     (error) => error === reason,
@@ -507,7 +1155,7 @@ for (const [label, result, openState, error] of [
     const herdr = new Herdr(tui, { ...managedParent, terminal: "t1" }, core);
     const owned: unknown[] = [];
     await assert.rejects(
-      herdr.open({ binding, agent, cwd: ".", directory }, (resource) => owned.push(resource)),
+      herdr.open({ ...launchInput, cwd: ".", directory }, (resource) => owned.push(resource)),
       error,
     );
     assert.deepEqual(owned, openState === undefined ? [] : [{ kind: "terminal", id: "t7", open: openState }]);
@@ -539,7 +1187,7 @@ for (const [label, failure, diagnostic] of [
     });
     const herdr = new Herdr(tui, { ...managedParent, terminal: "t1" }, core);
     await assert.rejects(
-      herdr.open({ binding, agent, cwd: ".", directory }, () => assert.fail("unexpected ownership")),
+      herdr.open({ ...launchInput, cwd: ".", directory }, () => assert.fail("unexpected ownership")),
       (error: Error) => {
         assert.match(error.message, diagnostic);
         assert.doesNotMatch(String(error), /SHEPARD_BINDING|PERMISSION_DELEGATION_REQUIRED/);
@@ -557,7 +1205,7 @@ test("core never searches the working directory for Pi when PATH is unset", asyn
   const core = t.mock.fn(async () => assert.fail("must not launch project-local pi"));
   const herdr = new Herdr(tui, { terminal: "t1" }, core);
   await assert.rejects(
-    herdr.open({ binding, agent, cwd: ".", directory }, () => assert.fail("unexpected ownership")),
+    herdr.open({ ...launchInput, cwd: ".", directory }, () => assert.fail("unexpected ownership")),
     /Cannot find an executable pi/,
   );
   assert.equal(core.mock.callCount(), 0);
@@ -589,7 +1237,7 @@ for (const mode of ["empty", "relative", "absolute"] as const)
     });
     const herdr = new Herdr(tui, { terminal: "t1" }, core);
     const owned: unknown[] = [];
-    await herdr.open({ binding, agent, cwd: "/different-child-cwd", directory }, (resource) => owned.push(resource));
+    await herdr.open({ ...launchInput, cwd: "/different-child-cwd", directory }, (resource) => owned.push(resource));
     assert.deepEqual(owned, [{ kind: "terminal", id: "t1b", open: true }]);
     assert.equal(core.mock.callCount(), 1);
   });
@@ -607,7 +1255,7 @@ test("core reports cancellation when Pi lookup fails after cancellation", async 
   try {
     const herdr = new Herdr(tui, { terminal: "t1" }, core);
     await assert.rejects(
-      herdr.open({ binding, agent, cwd: ".", directory, signal: controller.signal }, () =>
+      herdr.open({ ...launchInput, cwd: ".", directory, signal: controller.signal }, () =>
         assert.fail("unexpected ownership"),
       ),
       (error) => error === cancelled,

@@ -2,7 +2,7 @@ import { createServer, createConnection, type Socket } from "node:net";
 import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { createBirpc, type BirpcReturn } from "birpc";
 import split from "split2";
 import { Ajv } from "ajv";
@@ -159,7 +159,7 @@ export async function waitFor<T>(pending: Promise<T>, signal?: AbortSignal): Pro
 
 /** Allocate a private listener; the parent Runtime owns socket and temp-directory teardown. */
 export async function listen(accept: (socket: Socket) => void, failed: (error: Error) => void) {
-  const root = tmpdir();
+  const root = resolve(tmpdir());
   const prefix = "shp-";
   const filename = "child.sock";
   // mkdtemp will append six ASCII bytes to the prefix.

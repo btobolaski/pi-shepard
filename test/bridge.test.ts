@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createConnection, Server, Socket } from "node:net";
 import { once } from "node:events";
 import { access, mkdir, mkdtemp, rm, stat } from "node:fs/promises";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import {
   connect,
   listen,
@@ -15,7 +15,7 @@ import {
   type ParentMethods,
 } from "../src/bridge.ts";
 import { fixture } from "./runtime-fixture.ts";
-import { deferred, failOnceClose, captureServer, until } from "./harness.ts";
+import { deferred, failOnceClose, captureServer, testEnv, until } from "./harness.ts";
 
 const identity = {
   parentSessionId: "parent",
@@ -60,6 +60,33 @@ async function setup(t: test.TestContext, parentSessionId = "parent") {
     },
   };
 }
+test("a child in another cwd uses its launch binding with relative TMPDIR", async (t) => {
+  const f = await fixture(t, { delay: true });
+  const original = process.cwd(),
+    parent = await mkdtemp("/tmp/shp-test-"),
+    childCwd = join(parent, "child");
+  try {
+    await mkdir(childCwd);
+    await mkdir(join(parent, "tmp"));
+    process.chdir(parent);
+    testEnv(t, "TMPDIR", "tmp");
+    f.host.cwd = childCwd;
+    const id = await f.runtime.start("test", "cross-cwd assignment");
+    await until(() => f.bindings.has(id));
+    const child = f.children.get(id)!;
+    process.chdir(childCwd);
+    child.ctx.cwd = childCwd;
+    await child.emit("session_start");
+    await until(() => child.messages.length > 0 || child.diagnostics.length > 0);
+    assert.deepEqual(child.messages, ["cross-cwd assignment"], child.diagnostics.join("; "));
+    await f.complete(id);
+    assert.equal(f.runtime.get(id).status, "completed");
+  } finally {
+    process.chdir(original);
+    await f.runtime.dispose();
+    await rm(parent, { recursive: true, force: true });
+  }
+});
 for (const atLimit of [false, true])
   test(`two listeners route independently with TMPDIR ${atLimit ? "at" : "beyond"} the socket budget`, async () => {
     const fixtureRoot = await mkdtemp("/tmp/shp-test-");

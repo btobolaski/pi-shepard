@@ -24,6 +24,7 @@ import {
   fakePermissions,
   until,
   tempDir,
+  testEnv,
   binding,
   agent,
 } from "./harness.ts";
@@ -158,6 +159,37 @@ async function running(t: test.TestContext, configure?: (fake: ReturnType<typeof
     children,
   };
 }
+test("private package lookup failure is safe in history, inspect, wait and workflow outcomes", async (t) => {
+  const f = await running(t);
+  const marker = "SYNTHETIC-CREDENTIAL-MARKER";
+  const source = `git:https://fixture:${marker}@example.invalid/team/package@v1`;
+  const user = join(f.home, ".pi/agent");
+  testEnv(t, "PI_PACKAGE_DIR");
+  testEnv(t, "PI_OFFLINE");
+  testEnv(t, "PI_CODING_AGENT_DIR", user);
+  await writeFile(join(user, "settings.json"), JSON.stringify({ packages: [source] }));
+  await writeFile(join(user, "shepard/agents/test.json"), JSON.stringify({ ...agent, disabledExtensions: [source] }));
+  const native = t.mock.fn(async () => assert.fail("unexpected native launch"));
+  const herdr = new Herdr(native, { env: "1", workspace: "w", pane: "p" });
+  t.mock.method(Herdr.prototype, "open", openNative.bind(herdr));
+  const { invoked } = await invokeWorkflow(
+    f,
+    "lookup",
+    `export const description="lookup",inputSchema={},outputSchema={};
+    export default ctx=>ctx.run("lookup",{agent:"test",prompt:"never dispatched"});`,
+  );
+  const waited = await f.tool("shepard_wait", { taskIds: [invoked.taskId], timeoutMs: 3000 });
+  const workflow = await f.tool("shepard_inspect", invoked);
+  const task = workflow.details as TaskDetail;
+  assert.ok(task.kind === "workflow" && task.status === "completed");
+  const child = await f.tool("shepard_inspect", { taskId: task.children[0] });
+  for (const result of [task.result, child.details]) {
+    assert.match(JSON.stringify(result), /Missing Pi package source/);
+  }
+  for (const surface of [f.manager.getBranch(), child, workflow, waited, f.diagnostics, f.notifications])
+    assert.ok(!JSON.stringify(surface).includes(marker), "credential must not leave the resolver boundary");
+  assert.equal(native.mock.callCount(), 0);
+});
 test("environment-bound factory exposes only child tools", (t) => {
   const f = boundFactory(t, JSON.stringify(binding));
   shepard(f.pi);
@@ -1251,6 +1283,40 @@ test("a hidden workflow result cannot be accepted without required outcome recor
   assert.ok(task.status === "failed" && /absent/.test(task.error));
   assert.equal("result" in task, false);
 });
+test("closing during snapshot inventory does not report its late rejection as native failure", async (t) => {
+  const f = await running(t),
+    held = holdCall(t);
+  await writeFile(
+    join(f.home, ".pi/agent/shepard/agents/test.json"),
+    JSON.stringify({ ...agent, disabledExtensions: ["missing"] }),
+  );
+  const command = t.mock.fn(async () => assert.fail("unexpected native command"));
+  let signal: AbortSignal | undefined;
+  const herdr = new Herdr(
+    command,
+    { env: "1", pane: "parent", workspace: "w" },
+    undefined,
+    async (_cwd, launchSignal) => {
+      signal = launchSignal;
+      await held.wait();
+      throw new Error("late inventory failure");
+    },
+  );
+  t.mock.method(Herdr.prototype, "open", openNative.bind(herdr));
+  const child = (await f.tool("shepard_start", { agent: "test", prompt: "must not dispatch" })).details as {
+    taskId: string;
+  };
+  await until(held.entered);
+  const closing = f.tool("shepard_close", child);
+  await until(() => signal?.aborted === true);
+  held.release();
+  await closing;
+  const outcome = (await f.tool("shepard_inspect", child)).details as TaskDetail;
+  assert.ok(outcome.status === "stopped" && outcome.cause === "close");
+  assert.equal(command.mock.callCount(), 0);
+  assert.deepEqual(f.diagnostics, []);
+});
+
 for (const busy of [true, false])
   test(
     "real close joins cancelled native start and preserves " + (busy ? "busy cancellation" : "non-busy diagnostics"),

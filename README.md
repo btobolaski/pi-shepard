@@ -50,7 +50,51 @@ directory, and compatible fork. Installing this peer alone does not load its ext
 Install agents at `~/.pi/agent/shepard/agents/<name>.json`. [reviewer.json](examples/agents/reviewer.json) is an
 example; choose an available `provider/id` model with configured credentials. Required fields are `name`, `description`,
 `model`, `tools`, and `instructions`. Names must be kebab-case and match their filename. Text fields must be strings;
-`tools` is an array of native Pi selection entries.
+`tools` is an array of native Pi selection entries. The optional `disabledExtensions` field accepts an array of nonblank
+strings. An invalid value is reported with the agent file path and field name.
+
+To use `shepard_ask` instead of the ask-user extension in the reviewer, add this field to the installed reviewer JSON:
+
+```json
+{ "disabledExtensions": ["btobolaski/pi-ask-user"] }
+```
+
+A nonempty list selects which extension factories run in that agent's direct and workflow children. It does not change
+the parent, edit shared settings, or override native tool selection. Selectors match an exact package source (all its
+extension entries), an absolute entry path, a `builtin:<name>` ID, or a GitHub `owner/repo` across Git transports and
+pins, including GitHub’s SSH endpoint at `ssh.github.com:443`. If Pi deduplicates two paths to the same file, its
+inventory may no longer associate that entry with the package source you named. Use the entry’s absolute path instead.
+
+Shepard trims leading and trailing whitespace from every selector, including absolute paths. If both `"/ext/entry.ts"`
+and `"/ext/entry.ts "` are in Pi’s inventory, the selector `"/ext/entry.ts "` excludes the unpadded file. The file with
+the trailing space can remain loaded without an unmatched warning. To exclude it, use a safe alias present in Pi’s
+inventory or its exact package source if Pi retained that association.
+
+An unmatched selector produces a nonfatal diagnostic in the parent (shown as an error notification), even if all
+selectors miss. A match on Shepard’s required protocol entry also produces a diagnostic: the child retains that entry
+once but still excludes matching optional siblings. Both notices identify the agent and the zero-based
+`disabledExtensions` index instead of printing a potentially private source. Shepard does not restore an excluded
+permission provider; no assignment is sent without exact-session readiness.
+
+The snapshot uses enabled **user** extensions and built-ins, ignoring project-only factories and project overrides. For
+example, user-enabled `builtin:mcp` remains eligible even if a trusted project disables it. Remove the field or set it
+to `[]` to return to native discovery, which honors that project override. Start a new child to pick up a changed
+selection. `/reload` reuses the original `-e` arguments, not copies of the files: replacing a file at a selected path
+can change which factory Pi loads. This is not a package or skill filter: Pi may still resolve or install packages and
+discover their other resources. A settings or resolution error during the **parent’s snapshot lookup** stops launch.
+Shepard reports the failure category and recognized file error codes, not raw resolver text that could contain private
+package URLs. After launch, the child’s Pi handles its own diagnostics; a project settings warning, for example, need
+not stop the child. If Pi skips an unavailable source offline and returns an inventory, Shepard uses it as-is. While Pi
+is performing a synchronous npm lookup, the parent can become unresponsive.
+
+A snapshot requires the SDK's built-in registry and path normalizer. Shepard matches files by identity and passes Pi a
+concrete path: the canonical spelling or a discovered alias that Pi can load unchanged. If neither is usable, launch
+stops. When Pi returns a directory as one extension, Shepard uses Pi’s Jiti resolver to find the concrete entry file
+without loading it in the parent. It never passes a directory to `-e`. The SDK Git parser is required only when
+comparing a GitHub selector with a Git source.
+
+For snapshot mode, verify the SDK is from the same Pi distribution as **the selected host's** executable: `pi` on PATH
+for core, or the Pi used by Herdr TUI's `--kind pi`. You need not install or check the other host.
 
 Optional `~/.pi/agent/shepard/settings.json`:
 
@@ -88,7 +132,8 @@ default agents view; these checks do not verify that rendering. In the TUI only,
 no-focus tab in the parent's captured workspace, even when another workspace is visible. Shepard does not track manual
 parent-tab moves. Use the native child view or tab to inspect activity and interact with Pi; pi-permission-system owns
 permission routing and decisions. Both launchers use the parent's cwd and start normal interactive Pi with
-`--session-id`, the configured model/instructions, native `--tools`, and this extension. The assignment is **not** a
+`--session-id`, the configured model/instructions, native `--tools`, and this extension. A nonempty `disabledExtensions`
+list adds `--no-extensions` and passes the retained entries with repeated `-e` flags. The assignment is **not** a
 command-line prompt. It is submitted through the child's `pi.sendUserMessage()` only after its own session, bridge,
 native configuration, and permission integration initialize and the required delegation acknowledgement arrives.
 
@@ -368,7 +413,9 @@ failures were each observed to return nonzero and were removed.
 An early isolated probe on hc 0.1.20 observed bare `pi` starting a harmless operator template's command. Using Pi's
 absolute path started Pi 1.6.0 itself with its startup flags in the process arguments. Repository tests assert what
 Shepard sends, not how a live core resolves templates. The broader core and Desktop smoke tests were not run; the tests
-do not verify Desktop's sidebar rendering.
+do not verify Desktop's sidebar rendering. Snapshot tests check Pi’s inventory, the emitted argv, and the SDK loader’s
+membership across reload and relaunch. In the live Herdr core smoke, the retained user extension factory ran in the
+child; the excluded user and project-only factories did not.
 
 OpenSpec task 5.2 is one operator-assisted integration smoke pass, not a recurring acceptance campaign. It covers one
 configured interactive child, one human permission request, guidance/question/reply, explicit completion and retained

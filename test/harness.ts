@@ -1,5 +1,6 @@
 import { setTimeout } from "node:timers/promises";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { Server } from "node:net";
@@ -18,16 +19,21 @@ import type { Binding } from "../src/bridge.ts";
 import type { NativeAdapter } from "../src/herdr.ts";
 import type { DelegationService, PermissionProvider } from "../src/permissions.ts";
 
+export function testEnv(t: TestContext, key: string, value?: string) {
+  const previous = process.env[key];
+  const set = (v?: string) => {
+    if (v === undefined) delete process.env[key];
+    else process.env[key] = v;
+  };
+  set(value);
+  t.after(() => set(previous));
+}
+
 export async function mockPiPath(t: TestContext, prepend: string[] = []) {
   const directory = await tempDir(t);
   const pi = join(directory, "pi");
   await writeFile(pi, "", { mode: 0o700 });
-  const previous = process.env.PATH;
-  process.env.PATH = [...prepend, directory].join(delimiter);
-  t.after(() => {
-    if (previous === undefined) delete process.env.PATH;
-    else process.env.PATH = previous;
-  });
+  testEnv(t, "PATH", [...prepend, directory].join(delimiter));
   return pi;
 }
 export function busyError(overrides: Record<string, unknown> = {}) {
@@ -81,11 +87,13 @@ export function captureServer(t: TestContext): () => Server {
   };
 }
 
+export const shepardEntry = fileURLToPath(new URL("../src/index.ts", import.meta.url));
 export const agent = {
   name: "test",
   description: "test",
   model: "p/m",
   tools: ["read"],
+  disabledExtensions: [] as string[],
   instructions: "instructions",
 };
 export const binding = {

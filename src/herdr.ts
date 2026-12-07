@@ -1,9 +1,12 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { access, constants, mkdir, stat, writeFile } from "node:fs/promises";
-import { delimiter, isAbsolute, join, sep } from "node:path";
-import { fileURLToPath } from "node:url";
+import { access, constants, mkdir, realpath, stat, writeFile } from "node:fs/promises";
+import { delimiter, isAbsolute, join, resolve, sep } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
+
+import { DefaultPackageManager, getAgentDir, getPackageDir, SettingsManager } from "@earendil-works/pi-coding-agent";
+
 import type { AgentDefinition } from "./catalog.ts";
 import type { Binding } from "./bridge.ts";
 import { errorText, type OwnedResource } from "./types.ts";
@@ -56,6 +59,7 @@ async function piExecutable(signal?: AbortSignal): Promise<string> {
     const path = prefix + (prefix.endsWith(sep) ? "" : sep) + "pi";
     try {
       if (!(await stat(path)).isFile()) continue;
+      signal?.throwIfAborted();
       await access(path, constants.X_OK);
       return path;
     } catch {
@@ -83,6 +87,195 @@ function terminalState({ state, reason }: CoreTerminal) {
   return state;
 }
 
+const protocolEntry = fileURLToPath(new URL("./index.ts", import.meta.url));
+type Entry = { path: string; source?: string };
+type ExtensionInventory = (cwd: string, signal?: AbortSignal) => Promise<Entry[]>;
+// These Pi internals are not package exports. Ordinary launches do not need them.
+const sdkModule = (entry: string) => import(pathToFileURL(join(getPackageDir(), "dist", entry)).href);
+// Only known codes may cross the task-history boundary; SDK messages and arbitrary codes can contain a source URL.
+function safeFileCode(error: unknown): string {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return code && ["ELOCKED", "EACCES", "EPERM", "ENOENT", "ENOTDIR", "EISDIR"].includes(code) ? " (" + code + ")" : "";
+}
+async function userExtensions(cwd: string, signal?: AbortSignal): Promise<Entry[]> {
+  const agentDir = getAgentDir();
+  const settingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: false });
+  const [failure] = settingsManager.drainErrors();
+  if (failure) {
+    const cause =
+      failure.error instanceof SyntaxError
+        ? "invalid Pi settings JSON"
+        : "cannot load Pi settings" + safeFileCode(failure.error);
+    throw new Error(`${failure.path ?? "Pi user settings"}: ${cause}`);
+  }
+  let names: string[];
+  try {
+    const registry = await sdkModule("extensions/index.js");
+    names = registry.builtInExtensions.map(({ name }: { name: string }) => name);
+    if (!names.every((name) => typeof name === "string" && name.trim())) throw new Error("invalid built-in name");
+  } catch (error) {
+    throw new Error("Unsupported Pi built-in registry: " + errorText(error), { cause: error });
+  }
+  signal?.throwIfAborted();
+  const manager = new DefaultPackageManager({ cwd, agentDir, settingsManager, builtinExtensions: names });
+  // SDK errors can quote private package URLs. Only a safe failure category belongs in task history.
+  const { extensions } = await manager
+    .resolve(async () => "error")
+    .catch((error: unknown) => {
+      if (error instanceof Error && error.message.startsWith("Missing source:"))
+        throw new Error("Missing Pi package source; check that packages in user settings are installed");
+      throw new Error(
+        "Pi extension inventory resolution failed" + safeFileCode(error) + "; check package sources in user settings",
+      );
+    });
+  return extensions
+    .filter((entry) => entry.enabled && entry.metadata.scope === "user")
+    .map(({ path, metadata }) => ({
+      path,
+      source: metadata.origin === "package" ? metadata.source : undefined,
+    }));
+}
+
+async function sdkFunction(entry: string, name: string) {
+  const module = await sdkModule(entry).catch((cause: unknown) => {
+    throw new Error(`Unsupported Pi SDK: cannot load dist/${entry} for ${name}`, { cause });
+  });
+  if (typeof module[name] !== "function") throw new Error(`Unsupported Pi SDK: dist/${entry} does not export ${name}`);
+  return module[name];
+}
+
+// Normalize only the shorthand comparison input. Pi's hosted-Git parser needs the undotted authority for tree refs
+// and already decodes some transports, so normalize unreserved escapes before parsing, never after it.
+function shorthandSource(source: string) {
+  return source.replace(
+    /^((?:git:\s*)?(?:[\w+-]+:\/\/)?(?:[^/@]*@)?(?:(?:ssh|www)\.)?github\.com)\.?([:/].*)$/i,
+    (_, authority: string, tail: string) =>
+      authority +
+      tail.replace(/%[\da-f]{2}/gi, (escape) => {
+        const char = String.fromCharCode(parseInt(escape.slice(1), 16));
+        return /[\w.~-]/.test(char) ? char : escape;
+      }),
+  );
+}
+
+async function snapshotArgs(
+  entries: Entry[],
+  agent: AgentDefinition,
+  diagnostic: (message: string) => void,
+  signal?: AbortSignal,
+) {
+  signal?.throwIfAborted();
+  const shorthand = /^[\w-]+\/[\w.-]+$/;
+  const repoSelectors = new Set(agent.disabledExtensions.filter((s) => shorthand.test(s)));
+  let parseGitUrl: ((source: string) => { host: string; path: string } | null) | undefined;
+  let jiti: { esmResolve(path: string, options: { try: true }): string | undefined } | undefined;
+  const required = await realpath(protocolEntry);
+  signal?.throwIfAborted();
+  const protocolFile = await stat(required, { bigint: true });
+  const fileStat = (id: string) => (id === required ? protocolFile : stat(id, { bigint: true }));
+  const identity = (path: string) => (path === protocolEntry ? required : realpath(path));
+  const paths = new Map<string, Set<string>>();
+  const excluded = new Set<string>();
+  const selectors = new Map<string, "unmatched" | "matched" | "required">(
+    agent.disabledExtensions.map((s) => [s, "unmatched"]),
+  );
+  const inventory: Entry[] = [{ path: protocolEntry }, ...entries];
+  for (const { path, source: rawSource } of inventory) {
+    signal?.throwIfAborted();
+    const source = rawSource?.trim();
+    const builtin = path.startsWith("builtin:");
+    if (!builtin && !isAbsolute(path)) throw new Error("Expected absolute Pi extension entry: " + path);
+    const inventoryId = builtin ? path : await identity(path);
+    let file = path,
+      id = inventoryId,
+      directoryAlias: string | undefined;
+    signal?.throwIfAborted();
+    let info = builtin ? undefined : await fileStat(id);
+    if (info?.isDirectory()) {
+      // Resolve as Pi's importer would, without importing the extension in the parent.
+      signal?.throwIfAborted();
+      // Pi's unbundled loader supplies package-name aliases, not ambient JITI_ALIAS redirects.
+      // None of its package names match these absolute inventory paths.
+      const resolver = (jiti ??= (await sdkFunction("core/extensions/jiti-loader.js", "createJiti"))(import.meta.url, {
+        alias: {},
+        moduleCache: false,
+      }));
+      signal?.throwIfAborted();
+      const url = resolver.esmResolve(path, { try: true });
+      if (url) {
+        file = fileURLToPath(url);
+        id = await identity(file);
+        // Jiti can return the canonical child of a symlinked directory. Keep the inventoried spelling too.
+        if (path !== inventoryId && file.startsWith(inventoryId + sep))
+          directoryAlias = join(path, file.slice(inventoryId.length));
+        signal?.throwIfAborted();
+        info = await fileStat(id);
+      }
+    }
+    let repo: string | undefined;
+    if (repoSelectors.size && source && /^(?:git:|(?:https?|ssh):\/\/)/.test(source)) {
+      signal?.throwIfAborted();
+      const parse = (parseGitUrl ??= await sdkFunction("utils/git.js", "parseGitUrl"));
+      const git = parse(shorthandSource(source));
+      if (git && /^(?:ssh\.)?github\.com\.?$/i.test(git.host) && shorthand.test(git.path))
+        repo = git.path.toLowerCase();
+    }
+    // Collapse hard links only to this installation's protocol file, not independent copies.
+    const key = info?.dev === protocolFile.dev && info.ino === protocolFile.ino ? required : id;
+    for (const [selector, state] of selectors) {
+      if (
+        selector !== path &&
+        selector !== inventoryId &&
+        selector !== directoryAlias &&
+        selector !== file &&
+        selector !== id &&
+        selector !== source &&
+        (!repoSelectors.has(selector) || selector.toLowerCase() !== repo)
+      )
+        continue;
+      if (key === required) selectors.set(selector, "required");
+      else {
+        excluded.add(id);
+        // Exclude the sibling without losing a required-entry notice for the same selector.
+        if (state !== "required") selectors.set(selector, "matched");
+      }
+    }
+    const aliases = paths.get(key) ?? new Set<string>();
+    // A different hard-link path can break Shepard's relative imports. Use it to match, never to launch Shepard.
+    if (key === id && (builtin || info?.isFile())) {
+      aliases.add(id).add(file);
+      if (directoryAlias) aliases.add(directoryAlias);
+    }
+    paths.set(key, aliases);
+  }
+  const args = ["--no-extensions"];
+  signal?.throwIfAborted();
+  const normalizePath = await sdkFunction("utils/paths.js", "normalizePath");
+  for (const [id, aliases] of paths) {
+    signal?.throwIfAborted();
+    if (excluded.has(id)) continue;
+    let argument = id;
+    if (!id.startsWith("builtin:")) {
+      if (!aliases.size) throw new Error("Pi extension snapshot requires a concrete entry file: " + id);
+      // Prefer the canonical file, but a discovered alias can be the only spelling Pi loads unchanged.
+      const safe = [...aliases].find(
+        (path) => resolve(normalizePath(path, { trim: true, normalizeUnicodeSpaces: true })) === path,
+      );
+      if (!safe) throw new Error("Pi would normalize the extension entry path: " + JSON.stringify(id));
+      argument = safe;
+    }
+    args.push("-e", argument);
+  }
+  for (const [selector, state] of selectors) {
+    signal?.throwIfAborted();
+    if (state !== "matched")
+      diagnostic(
+        `${agent.name}: disabledExtensions[${agent.disabledExtensions.indexOf(selector)}]: ${state === "required" ? "Shepard protocol entry is required" : state}`,
+      );
+  }
+  return args;
+}
+
 export interface NativeAdapter {
   /** Validate parent identity once per admitted child, before allocating launch resources. */
   checkParent(): void;
@@ -92,7 +285,9 @@ export interface NativeAdapter {
       agent: AgentDefinition;
       cwd: string;
       directory: string;
-      /** Gates native starts and TUI retry delays; never aborts a handed-off command. */
+      /** Report nonfatal selector notices to the parent before native launch. */
+      diagnostic: (message: string) => void;
+      /** Gates preparation, notices, native starts and retry delays; never aborts a handed-off command. */
       signal?: AbortSignal;
     },
     owned: (resource: OwnedResource) => void,
@@ -105,6 +300,7 @@ export class Herdr implements NativeAdapter {
   private command: HerdrCommand;
   private readonly host?: ParentHost;
   private core: CoreCommand;
+  private readonly inventory: ExtensionInventory;
   constructor(
     command = herdrCommand,
     caller: ParentIdentity = {
@@ -114,7 +310,10 @@ export class Herdr implements NativeAdapter {
       workspace: process.env.HERDR_WORKSPACE_ID,
     },
     core: CoreCommand = coreCommand,
+    /** Injectable snapshot reader; ordinary launches leave discovery to Pi. */
+    inventory: ExtensionInventory = userExtensions,
   ) {
+    this.inventory = inventory;
     this.command = command;
     const { terminal, env, pane, workspace } = caller;
     if (terminal) this.host = { kind: "core", terminal };
@@ -132,18 +331,30 @@ export class Herdr implements NativeAdapter {
     return this.host;
   }
   async open(
-    { binding, agent, cwd, directory, signal }: Parameters<NativeAdapter["open"]>[0],
+    { binding, agent, cwd, directory, signal, diagnostic }: Parameters<NativeAdapter["open"]>[0],
     owned: (resource: OwnedResource) => void,
   ): Promise<void> {
     const host = this.parentHost();
-    await mkdir(directory, { recursive: true, mode: 0o700 });
+    signal?.throwIfAborted();
     const instructions = join(directory, binding.taskId + ".md");
-    await writeFile(
-      instructions,
-      agent.instructions +
-        "\n\nUse shepard_progress for progress, shepard_ask for blocking parent questions, and shepard_complete with your final text response. Assistant text and idleness do not complete your assigned task. Permissions are handled separately by pi-permission-system.\n",
-      { mode: 0o600 },
-    );
+    let extensionArgs = ["-e", protocolEntry];
+    try {
+      if (agent.disabledExtensions.length)
+        extensionArgs = await snapshotArgs(await this.inventory(cwd, signal), agent, diagnostic, signal);
+      signal?.throwIfAborted();
+      await mkdir(directory, { recursive: true, mode: 0o700 });
+      signal?.throwIfAborted();
+      await writeFile(
+        instructions,
+        agent.instructions +
+          "\n\nUse shepard_progress for progress, shepard_ask for blocking parent questions, and shepard_complete with your final text response. Assistant text and idleness do not complete your assigned task. Permissions are handled separately by pi-permission-system.\n",
+        { mode: 0o600 },
+      );
+    } catch (error) {
+      // No native command has been issued. A late preparation error must not replace cancellation.
+      signal?.throwIfAborted();
+      throw error;
+    }
     const env = { SHEPARD_BINDING: JSON.stringify(binding), PI_PERMISSION_DELEGATION_REQUIRED: "1" };
     const slash = agent.model.indexOf("/");
     const piArgs = [
@@ -157,8 +368,7 @@ export class Herdr implements NativeAdapter {
       nativeTools(agent.tools),
       "--append-system-prompt",
       instructions,
-      "-e",
-      fileURLToPath(new URL("./index.ts", import.meta.url)),
+      ...extensionArgs,
     ];
     if (host.kind === "core") {
       const parent = host.terminal;
@@ -188,6 +398,7 @@ export class Herdr implements NativeAdapter {
       return;
     }
     let response: unknown;
+    signal?.throwIfAborted();
     try {
       response = await this.command([
         "tab",

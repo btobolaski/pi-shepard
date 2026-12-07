@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { AgentActivityOutcome, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { connect, waitFor, type Binding, type Channel, type ParentMethods, type ChildMethods } from "./bridge.ts";
 import { permissionBinding, loadPermissionProvider } from "./permissions.ts";
@@ -25,10 +25,12 @@ export function childExtension(pi: ExtensionAPI, binding: Binding, load = loadPe
   let nativeActivity: Activity = "unknown";
   let permissionWait = false;
   let remindersLeft = 0;
+  let runAbortRequested = false;
   function disarmReminders(): void {
     remindersLeft = 0;
   }
-  let settledFailure: string | undefined;
+  let failedEntryId: string | undefined;
+  let boundaryOutcome: AgentActivityOutcome | undefined;
   function rejectQuestions(message: string): void {
     for (const question of questions.values()) question.reject(new Error(message));
     questions.clear();
@@ -86,6 +88,7 @@ export function childExtension(pi: ExtensionAPI, binding: Binding, load = loadPe
       if (!ctx) throw new Error("Child session is unavailable");
       rejectQuestions("Shepard native abort requested");
       ctx.abort();
+      runAbortRequested = true;
       report();
       return {};
     },
@@ -178,8 +181,13 @@ export function childExtension(pi: ExtensionAPI, binding: Binding, load = loadPe
   });
   pi.on("agent_start", () => {
     nativeActivity = "working";
-    settledFailure = undefined;
+    runAbortRequested = false;
+    failedEntryId = undefined;
+    boundaryOutcome = undefined;
     report();
+  });
+  pi.on("turn_end", ({ outcome, messageEntryId }) => {
+    failedEntryId = outcome === "error" ? messageEntryId : undefined;
   });
   pi.on("session_before_compact", () => {
     nativeActivity = "working";
@@ -207,15 +215,11 @@ export function childExtension(pi: ExtensionAPI, binding: Binding, load = loadPe
     else nativeFailure(event.errorMessage ?? "Native Pi compaction failed");
     report();
   });
-  pi.on("agent_before_settle", (event) => {
-    const last = event.context.contextMessages.at(-1);
-    settledFailure =
-      event.outcome === "error"
-        ? ((last?.role === "assistant" ? last.errorMessage : undefined) ??
-          "Native Pi execution settled with an error; inspect the child session")
-        : undefined;
+  pi.on("agent_before_settle", (event, context) => {
+    boundaryOutcome = event.outcome;
     // Other handlers can still continue an error boundary. Only settled failure or cancellation is terminal.
-    if (event.outcome !== "completed") return;
+    // Pi owns the draft after this handler returns; a later handler's abort cannot retract it here.
+    if (event.outcome !== "completed" || runAbortRequested || context.signal?.aborted) return;
     // Defer without spending: Pi's pending input includes passive notes as well as queued turns.
     if (!remindersLeft || event.continue || event.context.pendingMessages.length) return;
     // The draft itself supplies the model input; canContinue before injection may be false.
@@ -233,10 +237,22 @@ export function childExtension(pi: ExtensionAPI, binding: Binding, load = loadPe
       continue: true,
     };
   });
-  pi.on("agent_settled", (event) => {
+  pi.on("agent_settled", (event, context) => {
     nativeActivity = "idle";
     if (event.aborted) interrupted();
-    else if (settledFailure !== undefined) nativeFailure(settledFailure);
+    else if (boundaryOutcome === "aborted")
+      disarmReminders(); // Provider abort, not a session interrupt.
+    else if (boundaryOutcome === "error") {
+      // Later boundary handlers can omit the failed response. Only forward what Pi kept.
+      const entry =
+        failedEntryId === undefined
+          ? undefined
+          : context.sessionManager
+              .buildSessionProjection()
+              .entries.find(({ sourceEntry }) => sourceEntry.id === failedEntryId);
+      const assistant = entry?.messages.find((message) => message.role === "assistant");
+      nativeFailure(assistant?.errorMessage ?? "Native Pi execution settled with an error; inspect the child session");
+    }
     report();
   });
   pi.on("session_shutdown", async (event) => {
@@ -321,8 +337,13 @@ export function childExtension(pi: ExtensionAPI, binding: Binding, load = loadPe
     parameters: Type.Object({ response: Type.String() }, { additionalProperties: false }),
     async execute(_id, input, signal) {
       signal?.throwIfAborted();
-      const value = await waitFor(connection().rpc.complete(input), signal);
-      disarmReminders();
+      const acknowledged = connection()
+        .rpc.complete(input)
+        .then((value) => {
+          disarmReminders();
+          return value;
+        });
+      const value = await waitFor(acknowledged, signal);
       return {
         ...protocolResult(value),
         terminate: true,

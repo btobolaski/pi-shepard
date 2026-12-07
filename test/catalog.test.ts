@@ -81,11 +81,20 @@ test("named agent lookup reads only the selected definition without caching", as
   const catalog = new Catalog(home, (model) => {
     checked.push(model);
   });
-  assert.equal((await catalog.agent("reviewer")).instructions, selected.instructions);
-  assert.deepEqual(checked, [selected.model]);
-  await writeFile(join(home, "agents/reviewer.json"), JSON.stringify({ ...selected, instructions: "updated" }));
-  assert.equal((await catalog.agent("reviewer")).instructions, "updated");
-  assert.deepEqual(checked, [selected.model, selected.model]);
+  assert.deepEqual(await catalog.agent("reviewer"), { ...selected, disabledExtensions: [] });
+  for (const [disabledExtensions, expected] of [
+    [[], []],
+    [["  btobolaski/pi-ask-user  "], ["btobolaski/pi-ask-user"]],
+  ]) {
+    await writeFile(
+      join(home, "agents/reviewer.json"),
+      JSON.stringify({ ...selected, instructions: "updated", disabledExtensions }),
+    );
+    const updated = await catalog.agent("reviewer");
+    assert.equal(updated.instructions, "updated");
+    assert.deepEqual(updated.disabledExtensions, expected);
+  }
+  assert.deepEqual(checked, [selected.model, selected.model, selected.model]);
 });
 for (const name of ["sample", "missing"])
   test("named workflow " + name + " does not initialize unrelated blocking modules", { timeout: 3000 }, async (t) => {
@@ -140,6 +149,10 @@ for (const [name, field] of Object.entries({
   model: { model: "missing/model" },
   tools: { tools: null },
   instructions: { instructions: [] },
+  disabledNull: { disabledExtensions: null },
+  disabledString: { disabledExtensions: "extension" },
+  disabledMixed: { disabledExtensions: ["valid", 1] },
+  disabledBlank: { disabledExtensions: [" \t "] },
   missing: null,
   json: "{",
 }))
@@ -154,6 +167,8 @@ for (const [name, field] of Object.entries({
     assert.equal(result.diagnostics.length, 1);
     assert.match(result.diagnostics[0].path, /reviewer.json/);
     assert.doesNotMatch(result.diagnostics[0].error, /Unavailable agent|reviewer\.json/);
+    if (field && typeof field === "object" && "disabledExtensions" in field)
+      assert.match(result.diagnostics[0].error, /disabledExtensions/);
     if (field === null) assert.match(result.diagnostics[0].error, /tools/);
     if (name === "name") assert.match(result.diagnostics[0].error, /agent name must match filename$/);
     await assert.rejects(catalog.agent("reviewer"), /Unavailable agent reviewer/);

@@ -636,6 +636,7 @@ export class Runtime {
         binding: { ...child.identity, endpoint },
         agent: launch.agent,
         directory: launch.directory,
+        diagnostic: (message) => this.host.diagnostic(message),
         cwd: this.child(id).cwd,
         signal: AbortSignal.any([child.controller.signal, this.lifetime.signal]),
       },
