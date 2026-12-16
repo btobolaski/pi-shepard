@@ -1,10 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { cp } from "node:fs/promises";
+import { cp, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { terminal } from "../src/types.ts";
-import { deferred, until } from "./harness.ts";
+import { agent, deferred, until } from "./harness.ts";
 import { fixture, assertCompleted } from "./runtime-fixture.ts";
 
 async function examples(t: test.TestContext) {
@@ -88,6 +88,9 @@ test("direct and parallel workflow children share admission and configuration", 
   await until(() => f.runtime.get(id).children.length === 2);
   assert.equal(f.runtime.get(f.runtime.get(id).children[0]).status, "queued");
   await f.complete(direct, "direct");
+  assert.equal(f.runtime.get(id).status, "running");
+  const followUps = () => f.notices.filter((notice) => notice.trigger).map(({ task }) => task.taskId);
+  assert.deepEqual(followUps(), [direct]);
   for (const child of f.runtime.get(id).children) {
     await f.running(child);
     const task = f.runtime.get(child);
@@ -95,6 +98,7 @@ test("direct and parallel workflow children share admission and configuration", 
     await f.complete(child, child);
   }
   assert.equal((await f.settled(id)).status, "completed");
+  assert.deepEqual(followUps(), [direct, id]);
 });
 for (const cause of ["stop", "failure"])
   test(
@@ -248,6 +252,55 @@ test("workflow child visibility preserves wait rules, admission and hidden-desce
   assert.equal(f.children.size, 1);
   assert.deepEqual(f.closed, []);
 });
+test("workflow step outcomes release admission without notifying; child communication keeps its route", async (t) => {
+  const f = await fixture(t, { limit: 1 });
+  const { id } = await f.workflow(`export default async ctx => Object.fromEntries(
+    (await Promise.all(['a', 'b', 'c'].map(prompt => ctx.run(prompt, {agent:'test', prompt}))))
+      .map(outcome => [outcome.taskId, outcome])
+  );`);
+  await until(() => f.runtime.get(id).children.length === 3);
+  const [done, failed, stopped] = f.runtime.get(id).children;
+  const direct = await f.runtime.start("test", "direct");
+  const { child } = await f.running(done);
+  await child.tool("shepard_progress", { message: "working" });
+  const waiting = f.runtime.wait([id], 1000);
+  const asking = child.tool("shepard_ask", { question: "which result?" });
+  const question = (await waiting).tasks.find((task) => task.taskId === done)?.questions[0];
+  assert.ok(question);
+  await f.runtime.reply(done, question.questionId, "this result");
+  await asking;
+  await f.complete(done);
+  await child.tool("shepard_progress", { message: "after completion" });
+  const postTask = child.tool("shepard_ask", { question: "follow up?" });
+  await until(() => f.runtime.get(done).questions.at(-1)?.state === "pending");
+  await f.runtime.reply(done, f.runtime.get(done).questions.at(-1)!.questionId, "yes");
+  await postTask;
+  await (await f.running(failed)).child.emit("session_compact_failed", { reason: "manual", errorMessage: "failed" });
+  await (await f.running(stopped)).child.emit("agent_settled", { aborted: true });
+  const workflow = await f.settled(id);
+  assert.ok(workflow.kind === "workflow" && workflow.status === "completed");
+  assert.deepEqual(workflow.result, {
+    [done]: { taskId: done, status: "completed", response: "done" },
+    [failed]: { taskId: failed, status: "failed", error: "failed" },
+    [stopped]: { taskId: stopped, status: "stopped", cause: "interrupt" },
+  });
+  assert.deepEqual(
+    [done, failed, stopped].map((taskId) => f.runtime.get(taskId).status),
+    ["completed", "failed", "stopped"],
+  );
+  await f.complete(direct);
+  assert.deepEqual(
+    f.notices.map(({ task, trigger }) => [task.taskId, trigger, task.question?.postTask, task.progress?.postTask]),
+    [
+      [done, false, undefined, false],
+      [done, true, false, false],
+      [done, false, undefined, true],
+      [done, true, true, true],
+      [id, true, undefined, undefined],
+      [direct, true, undefined, undefined],
+    ],
+  );
+});
 test("sequential workflow steps receive prior child responses", async (t) => {
   const f = await fixture(t),
     { id } = await f.workflow(
@@ -314,6 +367,225 @@ test("ignored launch rejection still drains pending admissions and children admi
   await f.complete(f.runtime.get(id).children[1]);
   assert.equal((await f.settled(id)).status, "completed");
 });
+for (const retention of [undefined, false])
+  test(`valid FAIL report is available during cleanup (retainChildren: ${retention})`, async (t) => {
+    const gate = deferred(t);
+    const f = await fixture(t);
+    const probe = t.mock.method(f.panes, "probeShutdown", () => gate.gate.then(() => true));
+    const { id } = await f.workflow(`
+      ${retention === false ? "export const retainChildren = false;" : ""}
+      export default async ctx => {
+        await ctx.run('review', {agent:'test', prompt:'review'});
+        return {verdict:'FAIL'};
+      };
+    `);
+    await until(() => f.runtime.get(id).children.length === 1);
+    const childId = f.runtime.get(id).children[0];
+    assert.equal(probe.mock.callCount(), 0);
+    const waiting = f.runtime.wait([id], 1000);
+    await f.complete(childId);
+    const {
+      reason,
+      tasks: [report],
+    } = await waiting;
+    assert.equal(reason, "terminal");
+    assert.ok(report.kind === "workflow" && report.status === "completed");
+    assert.deepEqual(report.result, { verdict: "FAIL" });
+    await until(() => probe.mock.callCount() === 1);
+    assert.deepEqual(f.closed, []);
+    const replay = f.restore(structuredClone(f.history));
+    const replayedChild = replay.get(childId);
+    assert.ok(
+      replayedChild.kind === "child" && replayedChild.resource?.open && replayedChild.connection === "disconnected",
+    );
+    assert.equal(replay.get(id).status, "completed");
+    gate.release();
+    await until(() => f.closed.length === 1);
+    await replay.dispose();
+    assert.equal(probe.mock.callCount(), 1);
+    assert.deepEqual(f.closed, ["pane-" + childId]);
+    await assert.rejects(f.runtime.send(childId, "do not reopen"), /resource is closed/);
+  });
+
+async function childByPrompt(f: Awaited<ReturnType<typeof fixture>>, prompt: string) {
+  const matching = () => [...f.children].find(([, child]) => child.messages[0] === prompt);
+  await until(() => !!matching());
+  return matching()![0];
+}
+
+test("cleanup includes an early quit by a hidden child and late admissions without blocking siblings", async (t) => {
+  const releaseHidden = deferred(t);
+  const f = await fixture(t);
+  const { id } = await f.workflow(`
+    export default ctx => {
+      const report = {};
+      void ctx.run('first', {agent:'test', prompt:'handled'}).then(step => {
+        report.handled = step.status;
+        return ctx.run('late', {agent:'test', prompt:'late'});
+      });
+      return report;
+    };
+  `);
+  const handled = await childByPrompt(f, "handled");
+  await f.children.get(handled)!.emit("session_shutdown", { reason: "quit" });
+  await until(() => {
+    const task = f.runtime.get(handled);
+    return task.kind === "child" && task.connection === "disconnected";
+  });
+  const late = await childByPrompt(f, "late");
+  const hidden = f.history.filter((entry) => entry.taskId === handled);
+  f.history.splice(0, f.history.length, ...f.history.filter((entry) => entry.taskId !== handled));
+  assert.equal(f.children.get(handled)!.shutdownRequests(), 0);
+  assert.equal(f.runtime.get(id).status, "running");
+  t.mock.method(f.panes, "probeShutdown", async (_resource: unknown, taskId: string) => {
+    if (taskId === late) throw new Error("cannot verify late resource");
+    await releaseHidden.gate;
+    return true;
+  });
+  await f.complete(late);
+  const report = await f.settled(id);
+  assert.ok(report.kind === "workflow" && report.status === "completed");
+  assert.deepEqual(report.result, { handled: "failed" });
+  assert.deepEqual(report.children, [late]);
+  await until(() => f.diagnostics.some((message) => message.includes(late) && /cannot verify late/.test(message)));
+  releaseHidden.release();
+  await until(() => f.closed.length === 1);
+  assert.equal(f.children.get(handled)!.shutdownRequests(), 0);
+  assert.equal(f.children.get(late)!.shutdownRequests(), 1);
+  assert.deepEqual(f.closed, ["pane-" + handled]);
+  assert.ok(f.history.every((entry) => entry.taskId !== handled));
+  f.history.push(...hidden);
+  const failed = f.runtime.get(handled);
+  assert.ok(
+    failed.kind === "child" &&
+      failed.status === "failed" &&
+      failed.error === "Child session ended: quit" &&
+      failed.resource?.open === false,
+  );
+  assertCompleted(f.runtime, late, "done");
+});
+
+test("cleanup ignores direct, other-workflow, undispatched and already closed resources", async (t) => {
+  const f = await fixture(t);
+  const direct = await f.runtime.start("test", "direct");
+  await f.complete(direct);
+  const { id: other } = await f.workflow(
+    `
+    export const retainChildren = true;
+    export default async ctx => {await ctx.run('other', {agent:'test', prompt:'other'}); return {};};
+  `,
+    "other",
+  );
+  const unrelated = await childByPrompt(f, "other");
+  await f.complete(unrelated);
+  assert.equal((await f.settled(other)).status, "completed");
+  await writeFile(join(f.home, "agents/broken.json"), JSON.stringify({ ...agent, name: "broken" }));
+  const open = f.panes.open;
+  t.mock.method(f.panes, "open", (...args: Parameters<typeof open>) => {
+    if (args[0].agent.name !== "broken") return open(...args);
+    args[1]({ kind: "pane", id: "undispatched-pane", open: true });
+    return Promise.reject(new Error("failed before dispatch"));
+  });
+  const { id } = await f.workflow(`
+    export default ctx => {
+      void ctx.run('closed', {agent:'test', prompt:'already closed'});
+      void ctx.run('broken', {agent:'broken', prompt:'never dispatched'});
+      void ctx.run('open', {agent:'test', prompt:'open'});
+      return {};
+    };
+  `);
+  const alreadyClosed = await childByPrompt(f, "already closed"),
+    eligible = await childByPrompt(f, "open");
+  await f.complete(alreadyClosed);
+  await f.runtime.control(alreadyClosed, "close");
+  await f.complete(eligible);
+  const report = await f.settled(id);
+  assert.equal(report.status, "completed");
+  await until(() => f.closed.length === 2);
+  const undispatched = report.children.find((taskId) => !f.children.has(taskId))!;
+  const neverDispatched = f.runtime.get(undispatched);
+  assert.ok(neverDispatched.kind === "child" && neverDispatched.status === "failed" && neverDispatched.resource?.open);
+  for (const unchanged of [direct, unrelated, alreadyClosed])
+    assert.equal(f.children.get(unchanged)!.shutdownRequests(), 0);
+  assert.equal(f.children.get(eligible)!.shutdownRequests(), 1);
+  assert.deepEqual(f.closed, ["pane-" + alreadyClosed, "pane-" + eligible]);
+  assert.deepEqual(f.diagnostics, []);
+});
+
+test("invalid retention export rejects invocation before running the workflow or creating work", async (t) => {
+  const f = await fixture(t);
+  const open = t.mock.method(f.panes, "open");
+  await assert.rejects(
+    f.workflow(`
+    export const retainChildren = 'true';
+    export let invoked = false;
+    export default async ctx => {
+      invoked = true;
+      await ctx.run('child', {agent:'test', prompt:'must not launch'});
+      return {};
+    };
+  `),
+    /Unavailable workflow case.*retainChildren.*boolean/,
+  );
+  const definition = await import(pathToFileURL(join(f.home, "workflows/case/workflow.mjs")).href);
+  assert.equal(definition.invoked, false);
+  assert.deepEqual(f.runtime.summaries(), []);
+  assert.equal(open.mock.callCount(), 0);
+});
+
+test("retainChildren lets a completed workflow child receive guidance and send post-task messages", async (t) => {
+  const f = await fixture(t);
+  const { id } = await f.workflow(`export const retainChildren = true;
+    export default async ctx => ({response: (await ctx.run('one', {agent:'test', prompt:'initial'})).response});
+  `);
+  await until(() => f.runtime.get(id).children.length === 1);
+  const childId = f.runtime.get(id).children[0];
+  const { child } = await f.running(childId);
+  await f.complete(childId, "accepted");
+  const before = await f.settled(id);
+  assert.ok(before.status === "completed");
+  assert.deepEqual(await f.runtime.send(childId, "follow up"), { taskId: childId, submitted: true });
+  assert.deepEqual(child.messages, ["initial", "follow up"]);
+  const progress = await child.tool("shepard_progress", { message: "extra detail" });
+  assert.deepEqual(progress.details, { taskId: childId, postTask: true });
+  assert.deepEqual(f.runtime.get(id), before);
+  assertCompleted(f.runtime, childId, "accepted");
+  assert.equal(child.shutdownRequests(), 0);
+  assert.deepEqual(f.closed, []);
+});
+
+for (const ending of ["stop", "execution error", "invalid output", "recording error"] as const)
+  test(`no graceful shutdown after workflow ${ending}`, async (t) => {
+    const f = await fixture(t);
+    const { id, module } = await f.workflow(`export let finish;
+      export default async ctx => {
+        await ctx.run('one', {agent:'test', prompt:'initial'});
+        await new Promise(resolve => finish = resolve);
+        ${ending === "execution error" ? "throw new Error('execution failed');" : `return ${ending === "invalid output" ? "false" : "{}"};`}
+      };
+    `);
+    await until(() => f.runtime.get(id).children.length === 1);
+    const childId = f.runtime.get(id).children[0];
+    await f.complete(childId, "accepted");
+    await until(() => typeof module.finish === "function");
+    if (ending === "stop") await f.runtime.control(id, "stop");
+    if (ending === "recording error") {
+      const record = f.host.record;
+      t.mock.method(f.host, "record", (...args: Parameters<typeof record>) => {
+        if (args[0].kind === "workflow" && args[0].status === "completed") throw new Error("result append failed");
+        return record(...args);
+      });
+    }
+    module.finish();
+    const result = await f.settled(id);
+    assert.equal(result.status, ending === "stop" ? "stopped" : "failed");
+    if (ending === "recording error") assert.ok(result.status === "failed" && result.error === "result append failed");
+    assertCompleted(f.runtime, childId, "accepted");
+    assert.deepEqual(await f.runtime.send(childId, "still live"), { taskId: childId, submitted: true });
+    assert.equal(f.children.get(childId)!.shutdownRequests(), 0);
+    assert.deepEqual(f.closed, []);
+  });
+
 test("rejected admission cannot hide a child that is already owned", async (t) => {
   const f = await fixture(t),
     start = f.runtime.start.bind(f.runtime);

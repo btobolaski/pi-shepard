@@ -63,6 +63,11 @@ export function childExtension(pi: ExtensionAPI, binding: Binding, load = loadPe
     return { submitted: true };
   }
   const methods: ChildMethods = {
+    shutdown: () => {
+      if (!ctx || lifetime.signal.aborted) throw new Error("Child session is unavailable");
+      ctx.shutdown();
+      return {};
+    },
     assign: ({ prompt }) => {
       const result = submit(prompt);
       remindersLeft = completionReminderLimit;
@@ -260,9 +265,8 @@ export function childExtension(pi: ExtensionAPI, binding: Binding, load = loadPe
     disarmReminders();
     if (event.reason !== "reload" && event.reason !== "resume" && peer) {
       try {
-        await peer.rpc.failure({
-          error: "Child session ended: " + event.reason,
-        });
+        if (event.reason === "quit") await peer.rpc.exiting({});
+        else await peer.rpc.failure({ error: "Child session ended: " + event.reason });
       } catch {
         /* Endpoint loss is not proof of process exit. */
       }
@@ -333,7 +337,9 @@ export function childExtension(pi: ExtensionAPI, binding: Binding, load = loadPe
     name: "shepard_complete",
     label: "Complete Shepard task",
     description:
-      "Submit the immutable final text response. Only parent acceptance completes the task; native session stays open.",
+      "Submit the immutable final text response. Only parent acceptance completes the task. Direct sessions stay open. " +
+      "After a valid workflow result (including a FAIL verdict), Shepard requests graceful shutdown of its children " +
+      "unless the installed workflow exports retainChildren = true. Failed or stopped workflows do not start cleanup.",
     parameters: Type.Object({ response: Type.String() }, { additionalProperties: false }),
     async execute(_id, input, signal) {
       signal?.throwIfAborted();

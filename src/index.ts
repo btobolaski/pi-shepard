@@ -1,14 +1,14 @@
 import { basename, dirname, join } from "node:path";
 
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { getAgentDir, truncateHead } from "@earendil-works/pi-coding-agent";
 import { Type, type TSchema, type Static } from "typebox";
 import { Catalog, defaultHome } from "./catalog.ts";
-import { Runtime, HISTORY_TYPE } from "./runtime.ts";
+import { Runtime, HISTORY_TYPE, type Host } from "./runtime.ts";
 import { Herdr } from "./herdr.ts";
 import { childExtension } from "./child.ts";
 import type { Binding } from "./bridge.ts";
-import { errorText, isReference, jsonValue } from "./types.ts";
+import { errorText, isReference, jsonValue, terminal, type TaskDetail } from "./types.ts";
 
 function catalogFor(ctx: ExtensionContext): Catalog {
   return new Catalog(defaultHome(), (name) => {
@@ -29,6 +29,25 @@ function inspectionReference(ctx: ExtensionContext): string {
     HISTORY_TYPE +
     "). Use shepard_list / shepard_inspect."
   );
+}
+type Notice = Parameters<Host["notify"]>[0];
+function isShepardEntry(entry: SessionEntry): entry is Extract<SessionEntry, { type: "custom" }> & {
+  customType: typeof HISTORY_TYPE;
+} {
+  return entry.type === "custom" && entry.customType === HISTORY_TYPE;
+}
+function visible(ctx: ExtensionContext, id: string): boolean {
+  const sessionId = ctx.sessionManager.getSessionId();
+  // ponytail: O(history) native scan; consider a memo only after measured latency and scope approval.
+  return ctx.sessionManager
+    .getBranch()
+    .some(
+      (entry) =>
+        isShepardEntry(entry) &&
+        isReference(entry.data) &&
+        entry.data.taskId === id &&
+        entry.data.parentSessionId === sessionId,
+    );
 }
 export default function shepard(pi: ExtensionAPI): void {
   const encoded = process.env.SHEPARD_BINDING;
@@ -52,6 +71,8 @@ export default function shepard(pi: ExtensionAPI): void {
     return;
   }
   let runtime: Runtime | undefined;
+  let inRun = false;
+  const pending = new Map<string, Notice>();
   let initializationFailure: { cause: unknown } | undefined;
   function active(): Runtime {
     if (!runtime)
@@ -62,23 +83,43 @@ export default function shepard(pi: ExtensionAPI): void {
       );
     return runtime;
   }
-  function initialize(ctx: ExtensionContext): void {
-    // ponytail: O(history) native scans; consider a memo only after measured latency and scope approval.
-    const history = () =>
-      ctx.sessionManager
-        .getBranch()
-        .flatMap((entry) => (entry.type === "custom" && entry.customType === HISTORY_TYPE ? [entry.data] : []));
-    const visible = (id: string) =>
-      history().some(
-        (value) =>
-          isReference(value) && value.taskId === id && value.parentSessionId === ctx.sessionManager.getSessionId(),
+  function handoff(ctx: ExtensionContext, task: Notice, triggerTurn: boolean): void {
+    try {
+      if (!visible(ctx, task.taskId)) return;
+      const payload = truncateHead(JSON.stringify(task, null, 2), { maxBytes: 4096 });
+      const route = {
+        taskId: task.taskId,
+        status: task.status,
+        questionId: task.question?.questionId,
+      };
+      pi.sendMessage(
+        {
+          customType: "shepard.notification",
+          content:
+            JSON.stringify(route) +
+            "\n" +
+            inspectionReference(ctx) +
+            "\n" +
+            payload.content +
+            (payload.truncated ? TRUNCATION_NOTICE : ""),
+          display: true,
+          details: task,
+        },
+        { triggerTurn, deliverAs: triggerTurn ? "followUp" : "nextTurn" },
       );
-    runtime = new Runtime(
+    } catch (error) {
+      ctx.ui.notify("Native Shepard notification failed: " + errorText(error), "error");
+    }
+  }
+  function initialize(ctx: ExtensionContext): void {
+    const history = () =>
+      ctx.sessionManager.getBranch().flatMap((entry) => (isShepardEntry(entry) ? [entry.data] : []));
+    const owner = new Runtime(
       {
         sessionId: ctx.sessionManager.getSessionId(),
         cwd: ctx.cwd,
         history,
-        visible,
+        visible: (id) => visible(ctx, id),
         get instructionDirectory() {
           const file = ctx.sessionManager.getSessionFile();
           return file
@@ -86,46 +127,38 @@ export default function shepard(pi: ExtensionAPI): void {
             : join(getAgentDir(), "sessions", ctx.sessionManager.getSessionId());
         },
         record: (task, initial) => {
-          if (!initial && !visible(task.taskId)) return false;
+          if (!initial && !visible(ctx, task.taskId)) return false;
           pi.appendEntry(HISTORY_TYPE, task);
           return true;
         },
         diagnostic: (message) => ctx.ui.notify(message, "error"),
-        notify: (task, triggerTurn) => {
-          if (!visible(task.taskId)) return;
-          const payload = truncateHead(JSON.stringify(task, null, 2), {
-            maxBytes: 4096,
-          });
-          const route = {
-            taskId: task.taskId,
-            status: task.status,
-            questionId: task.question?.questionId,
-          };
-          pi.sendMessage(
-            {
-              customType: "shepard.notification",
-              content:
-                JSON.stringify(route) +
-                "\n" +
-                inspectionReference(ctx) +
-                "\n" +
-                payload.content +
-                (payload.truncated ? TRUNCATION_NOTICE : ""),
-              display: true,
-              details: task,
-            },
-            { triggerTurn, deliverAs: triggerTurn ? "followUp" : "nextTurn" },
-          );
+        notify: (task, triggerTurn, terminalWorkflow) => {
+          if (runtime !== owner) return;
+          // Pi can already be running while an earlier agent_start handler is awaiting.
+          if (terminalWorkflow && (inRun || ctx.signal)) {
+            if (visible(ctx, task.taskId)) pending.set(task.taskId, task);
+          } else handoff(ctx, task, triggerTurn);
         },
       },
       catalogFor(ctx),
       new Herdr(),
       history(),
     );
+    runtime = owner;
   }
-  pi.on("session_start", (_event, ctx) => {
+  function retire() {
+    const previous = runtime;
+    runtime = undefined;
+    inRun = false;
+    pending.clear();
+    return previous?.dispose();
+  }
+  pi.on("session_start", async (_event, ctx) => {
     initializationFailure = undefined;
     try {
+      await retire()?.catch((error) => {
+        ctx.ui.notify("Previous Shepard runtime teardown failed: " + errorText(error), "error");
+      });
       initialize(ctx);
     } catch (cause) {
       initializationFailure = { cause };
@@ -133,10 +166,15 @@ export default function shepard(pi: ExtensionAPI): void {
     }
   });
   pi.on("session_tree", () => active().pump());
-  pi.on("session_shutdown", async () => {
-    const previous = runtime;
-    runtime = undefined;
-    await previous?.dispose();
+  pi.on("session_shutdown", retire);
+  pi.on("agent_start", () => {
+    inRun = true;
+  });
+  pi.on("agent_settled", (_event, ctx) => {
+    inRun = false;
+    const notices = [...pending.values()];
+    pending.clear();
+    for (const notice of notices) handoff(ctx, notice, true);
   });
   pi.on("before_agent_start", (_event, ctx) => {
     const tasks = runtime?.summaries();
@@ -183,11 +221,12 @@ export default function shepard(pi: ExtensionAPI): void {
       structuredContent: value,
     };
   }
-  function tool<S extends TSchema>(
+  function tool<S extends TSchema, T>(
     name: string,
     description: string,
     parameters: S,
-    execute: (input: Static<S>, signal: AbortSignal | undefined, ctx: ExtensionContext) => Promise<unknown> | unknown,
+    execute: (input: Static<S>, signal: AbortSignal | undefined, ctx: ExtensionContext) => Promise<T> | T,
+    returnedTasks?: (value: T) => TaskDetail[],
   ): void {
     pi.registerTool({
       name,
@@ -197,7 +236,16 @@ export default function shepard(pi: ExtensionAPI): void {
       outputSchema: Type.Unknown(),
       executionMode: "parallel",
       async execute(_id, input, signal, _update, ctx) {
-        return result(await execute(input, signal, ctx), ctx);
+        const owner = runtime;
+        const value = await execute(input, signal, ctx);
+        // A cancelled detail read must not produce a result or consume a workflow notice.
+        if (returnedTasks) signal?.throwIfAborted();
+        const output = result(value, ctx);
+        if (returnedTasks && runtime === owner) {
+          for (const task of returnedTasks(value))
+            if (task.kind === "workflow" && terminal(task)) pending.delete(task.taskId);
+        }
+        return output;
       },
     });
   }
@@ -227,6 +275,7 @@ export default function shepard(pi: ExtensionAPI): void {
     "Inspect an owned task, explicit outcome, questions and native session references.",
     ref,
     (input) => active().get(input.taskId),
+    (task) => [task],
   );
   tool(
     "shepard_wait",
@@ -239,6 +288,7 @@ export default function shepard(pi: ExtensionAPI): void {
       { additionalProperties: false },
     ),
     (input, signal) => active().wait(input.taskIds, input.timeoutMs, signal),
+    ({ tasks }) => tasks,
   );
   tool(
     "shepard_send",

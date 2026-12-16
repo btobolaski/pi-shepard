@@ -41,7 +41,8 @@
       markers. Launch in snapshot mode and record that only the retained marker fired. Do not install or verify the
       other host or add a runtime version handshake. Passed on `2be053be` in disposable Herdr core `smk-bann9mot`:
       parent and child used the same Pi 1.8.0 distribution. All three factories ran in the parent. In the child launched
-      by `Herdr.open`, only `retained-user` ran; `excluded-user` and `project-only` did not. No assignment was dispatched.
+      by `Herdr.open`, only `retained-user` ran; `excluded-user` and `project-only` did not. No assignment was
+      dispatched.
 - [x] 2.6 In the README, document the four selector forms (exact package source, absolute entry path, `builtin:<name>`,
       GitHub `owner/repo`). Use the `builtin:mcp` example to contrast snapshots with native trusted-project overrides.
       Check the notes distinguish entry-point selection from package installation and other discovery, errors from

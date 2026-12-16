@@ -22,6 +22,8 @@ const schemas = {
   complete: Type.Object({ response: text }, { additionalProperties: false }),
   failure: Type.Object({ error: text }, { additionalProperties: false }),
   interrupted: Type.Object({}, { additionalProperties: false }),
+  exiting: Type.Object({}, { additionalProperties: false }),
+  shutdown: Type.Object({}, { additionalProperties: false }),
   assign: Type.Object({ prompt: text }, { additionalProperties: false }),
   guidance: Type.Object({ message: text }, { additionalProperties: false }),
   reply: Type.Object({ questionId: text, message: text }, { additionalProperties: false }),
@@ -43,8 +45,9 @@ export type ParentMethods = Pick<
   | "complete"
   | "failure"
   | "interrupted"
+  | "exiting"
 >;
-export type ChildMethods = Pick<Methods, "assign" | "guidance" | "reply" | "cancelQuestion" | "abort">;
+export type ChildMethods = Pick<Methods, "assign" | "guidance" | "reply" | "cancelQuestion" | "abort" | "shutdown">;
 export type Binding = {
   endpoint: string;
   taskId: string;

@@ -123,6 +123,38 @@ test("assignment follows the bound native configuration", async (t) => {
   assert.deepEqual(task.resource, { kind: "pane", id: "pane-" + id, open: true });
   assert.ok(!("paneId" in task) && !("paneOpen" in task));
 });
+test("native shutdown leaves completion acknowledgement and pending replies intact until settlement", async (t) => {
+  const f = await fixture(t),
+    { id, child } = await f.running();
+  await child.emit("agent_start");
+  const asking = child.tool("shepard_ask", { question: "pending reply" });
+  void asking.catch(() => {});
+  await until(() => f.runtime.get(id).questions.length === 1);
+  await f.runtime.connection(id).shutdown({});
+  assert.equal(child.shutdownRequests(), 1);
+  assert.equal(child.shutdownFinished(), undefined);
+  const completed = await f.complete(id, "immutable");
+  assert.equal(completed.terminate, true);
+  const questionId = f.runtime.get(id).questions[0].questionId;
+  await f.runtime.reply(id, questionId, "reply before settlement");
+  assert.deepEqual((await asking).details, {
+    taskId: id,
+    questionId,
+    reply: "reply before settlement",
+    postTask: false,
+  });
+  await child.emit("agent_settled");
+  await child.shutdownFinished();
+  await until(() => {
+    const task = f.runtime.get(id);
+    return task.kind === "child" && task.connection === "disconnected";
+  });
+  assertCompleted(f.runtime, id, "immutable");
+  assert.equal(child.abortRequests(), 0);
+  const task = f.runtime.get(id);
+  assert.ok(task.kind === "child" && task.resource?.open);
+});
+
 test("native API handoff does not prove acceptance or execution", async (t) => {
   const f = await fixture(t),
     { id, child } = await f.running();
@@ -581,6 +613,7 @@ for (const cancellation of ["caller", "parent"] as const)
         complete: () => ({}),
         failure: () => ({}),
         interrupted: () => ({}),
+        exiting: () => ({}),
         ask: async (input) => {
           questionId = input.questionId;
           await gate;
@@ -697,6 +730,7 @@ for (const outcome of ["ready", "timeout"] as const)
         reply: () => ({ replied: true }),
         cancelQuestion: () => ({}),
         abort: () => ({}),
+        shutdown: () => ({}),
       },
       new AbortController().signal,
     );

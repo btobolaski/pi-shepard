@@ -412,6 +412,296 @@ test("progress uses next-turn notification without waking an idle parent", async
     deliverAs: "nextTurn",
   });
 });
+const noticeIds = (f: ReturnType<typeof fakePi>) =>
+  f.notifications.map(({ message }) => (message as { details: { taskId: string } }).details.taskId);
+
+function recordedWorkflow(manager: SessionManager, taskId: string, onlyCompleted = false) {
+  return manager.getBranch().some((entry) => {
+    if (entry.type !== "custom" || entry.customType !== HISTORY_TYPE) return false;
+    const record = parseRecord(entry.data);
+    return (
+      record.kind === "workflow" &&
+      record.taskId === taskId &&
+      (onlyCompleted ? record.status === "completed" : record.status !== "running")
+    );
+  });
+}
+
+for (const read of [true, false])
+  test(`four workers: ${read ? "wait consumes the report" : "only the unread report notifies"}`, async (t) => {
+    const f = await running(t);
+    await f.emit("agent_start");
+    const {
+      invoked: { taskId },
+    } = await invokeWorkflow(
+      f,
+      "four-workers",
+      `
+      export const description = 'four workers';
+      export const inputSchema = {type:'object'}, outputSchema = {type:'array'};
+      export const retainChildren = true;
+      export default async ctx => (await Promise.all(['a','b','c','d'].map(prompt =>
+        ctx.run(prompt, {agent:'test', prompt})))).map(step => step.response);
+    `,
+    );
+    const waiting = read ? f.tool("shepard_wait", { taskIds: [taskId], timeoutMs: 1000 }) : undefined;
+    await until(
+      () => [...f.children.values()].filter((child) => child !== f.child && child.messages.length).length === 4,
+    );
+    if (read) await f.emit("agent_end"); // Completion between continuations, after Pi clears the active signal.
+    await Promise.all(
+      [...f.children.values()]
+        .filter((child) => child !== f.child)
+        .map((child) => child.tool("shepard_complete", { response: child.messages[0] })),
+    );
+    if (waiting) {
+      const { reason, tasks } = (await waiting).details as { reason: string; tasks: TaskDetail[] };
+      assert.equal(reason, "terminal");
+      assert.equal(tasks.length, 5);
+      const [report, ...children] = tasks;
+      assert.ok(report.kind === "workflow" && report.status === "completed");
+      assert.deepEqual(report.result, ["a", "b", "c", "d"]);
+      assert.ok(children.every((child) => child.kind === "child" && child.status === "completed"));
+    } else {
+      await until(() => recordedWorkflow(f.manager, taskId, true));
+    }
+    assert.deepEqual(noticeIds(f), []);
+    if (!read) {
+      await f.emit("agent_end"); // An already-pending notice must survive the end of the native run.
+      assert.deepEqual(noticeIds(f), []);
+    }
+    await f.emit("agent_settled");
+    assert.deepEqual(noticeIds(f), read ? [] : [taskId]);
+    if (!read) assert.deepEqual(f.notifications[0].options, { triggerTurn: true, deliverAs: "followUp" });
+    await f.emit("agent_settled");
+    assert.deepEqual(noticeIds(f), read ? [] : [taskId]);
+  });
+
+for (const duringProbe of [false, true])
+  test(`workflow cleanup timeout goes to the operator UI without a model turn (native probe: ${duringProbe})`, async (t) => {
+    const f = await running(t);
+    const notify = t.mock.method(f.ctx.ui, "notify");
+    const herdr = new Herdr(async (args) => {
+      assert.deepEqual(args, ["pane", "process-info", "--pane", "owned-pane"]);
+      throw Object.assign(new Error("Command failed"), { killed: true, signal: "SIGTERM", code: null });
+    });
+    const probe = t.mock.method(
+      Herdr.prototype,
+      "probeShutdown",
+      duringProbe ? herdr.probeShutdown.bind(herdr) : async () => assert.fail("Pi has not quit"),
+    );
+    const close = t.mock.method(Herdr.prototype, "close", async () => assert.fail("shutdown is unconfirmed"));
+    await f.emit("agent_start");
+    const {
+      invoked: { taskId },
+    } = await invokeWorkflow(
+      f,
+      "cleanup-timeout",
+      `
+    export const description = 'timeout';
+    export const inputSchema = true, outputSchema = true;
+    export default async ctx => ({ answer: (await ctx.run('review', {agent:'test', prompt:'review'})).response });
+  `,
+    );
+    await until(() => f.children.size === 2);
+    const [childId, child] = [...f.children].find(([id]) => id !== f.id)!;
+    await until(() => child.messages.length === 1);
+    const expired = new AbortController();
+    if (!duringProbe) {
+      await child.emit("agent_start");
+      t.mock.method(AbortSignal, "timeout", () => expired.signal);
+    }
+    await child.tool("shepard_complete", { response: "accepted" });
+    const waited = await f.tool("shepard_wait", { taskIds: [taskId], timeoutMs: 1000 });
+    const {
+      tasks: [report],
+    } = waited.details as { tasks: TaskDetail[] };
+    assert.ok(report.kind === "workflow" && report.status === "completed");
+    assert.deepEqual(report.result, { answer: "accepted" });
+    await until(() => child.shutdownRequests() === 1);
+    if (!duringProbe) expired.abort();
+    await until(() => notify.mock.callCount() === 1);
+    const [message, level] = notify.mock.calls[0].arguments;
+    assert.ok(message.includes(childId) && /timed out/.test(message));
+    assert.equal(level, "error");
+    await f.emit("agent_settled");
+    assert.deepEqual(noticeIds(f), []);
+    assert.equal(probe.mock.callCount(), duringProbe ? 1 : 0);
+    assert.equal(close.mock.callCount(), 0);
+    const detail = (await f.tool("shepard_inspect", { taskId: childId })).details as TaskDetail;
+    assert.ok(detail.kind === "child" && detail.status === "completed" && detail.resource?.open);
+    if (!duringProbe) assert.equal(detail.connection, "connected");
+  });
+
+async function gatedNotice(f: Awaited<ReturnType<typeof running>>, name: string) {
+  const {
+    invoked: { taskId },
+    module,
+  } = await invokeWorkflow(
+    f,
+    name,
+    `
+    export const description = 'gated report';
+    export const inputSchema = {type:'object'}, outputSchema = {type:'object'};
+    export let finish;
+    export default () => new Promise(resolve => { finish = resolve; });
+  `,
+  );
+  return {
+    taskId,
+    async finish(value: object = {}) {
+      module.finish(value);
+      await until(() => recordedWorkflow(f.manager, taskId));
+    },
+  };
+}
+
+for (const read of [true, false])
+  test(`workflow finishes during an earlier agent_start handler (read: ${read})`, async (t) => {
+    const earlier = holdCall(t);
+    const f = await running(t, ({ pi }) => pi.on("agent_start", earlier.wait));
+    const workflow = await gatedNotice(f, "starting");
+    const starting = f.emit("agent_start");
+    assert.ok(earlier.entered() && f.ctx.signal);
+    await workflow.finish({ review: "done" });
+    assert.deepEqual(noticeIds(f), []);
+    earlier.release();
+    await starting;
+    if (read) {
+      const { details } = await f.tool("shepard_inspect", { taskId: workflow.taskId });
+      const report = details as TaskDetail;
+      assert.ok(report.kind === "workflow" && report.status === "completed");
+      assert.deepEqual(report.result, { review: "done" });
+    }
+    await f.emit("agent_settled");
+    assert.deepEqual(noticeIds(f), read ? [] : [workflow.taskId]);
+  });
+
+for (const compacting of [false, true])
+  test(`workflow notice is immediate outside a parent run (manual compaction: ${compacting})`, async (t) => {
+    const f = await running(t);
+    if (compacting) {
+      t.mock.method(f.ctx, "isIdle", () => false);
+      await f.emit("session_before_compact", { reason: "manual" });
+    }
+    const workflow = await gatedNotice(f, "immediate");
+    await workflow.finish();
+    assert.deepEqual(noticeIds(f), [workflow.taskId]);
+    await f.tool("shepard_inspect", { taskId: workflow.taskId });
+    assert.deepEqual(noticeIds(f), [workflow.taskId]);
+  });
+
+for (const operation of ["inspect", "multi-wait", "nonterminal-reads"] as const)
+  test(`only returned terminal workflow details suppress a notice: ${operation}`, async (t) => {
+    const f = await running(t);
+    await f.emit("agent_start");
+    const a = await gatedNotice(f, "notice-a");
+    const b = await gatedNotice(f, "notice-b");
+    const c = await gatedNotice(f, "notice-c");
+    if (operation === "nonterminal-reads") {
+      const selection = { taskIds: [a.taskId], timeoutMs: 1000 };
+      const cancelled = new AbortController();
+      const wait = f.tool("shepard_wait", selection, cancelled.signal);
+      cancelled.abort();
+      await assert.rejects(wait, /cancelled/);
+      const timeout = await f.tool("shepard_wait", { ...selection, timeoutMs: 1 });
+      assert.equal((timeout.details as { reason: string }).reason, "timeout");
+      await f.tool("shepard_inspect", { taskId: a.taskId });
+    }
+    const report = { body: "x".repeat(60000) };
+    await a.finish(operation === "multi-wait" ? report : {});
+    await b.finish({ fail: NaN });
+    await f.tool("shepard_stop", { taskId: c.taskId });
+    if (operation === "inspect") await f.tool("shepard_inspect", { taskId: a.taskId });
+    if (operation === "multi-wait") {
+      // A question takes precedence over terminal status but the returned workflow details still count.
+      const asking = f.child.tool("shepard_ask", { question: "need input" });
+      await until(() => noticeIds(f).includes(f.id));
+      const waited = await f.tool("shepard_wait", { taskIds: [a.taskId, b.taskId, f.id], timeoutMs: 1000 });
+      assert.ok(waited.content[0].type === "text" && waited.content[0].text.includes("[Payload truncated]"));
+      const { reason, tasks } = waited.structuredContent as { reason: string; tasks: TaskDetail[] };
+      assert.ok(tasks[0].kind === "workflow" && tasks[0].status === "completed");
+      assert.deepEqual(tasks[0].result, report);
+      assert.equal(reason, "question");
+      assert.deepEqual(
+        tasks.map((task) => task.status),
+        ["completed", "failed", "running"],
+      );
+      await f.tool("shepard_reply", { taskId: f.id, questionId: tasks[2].questions[0].questionId, message: "ok" });
+      await asking;
+      assert.deepEqual(noticeIds(f), [f.id]);
+      f.notifications.length = 0;
+    }
+    await f.tool("shepard_list", {});
+    await f.tool("shepard_inspect", { taskId: f.id });
+    assert.deepEqual(noticeIds(f), []);
+    await f.emit("agent_settled");
+    assert.deepEqual(
+      noticeIds(f),
+      operation === "inspect"
+        ? [b.taskId, c.taskId]
+        : operation === "multi-wait"
+          ? [c.taskId]
+          : [a.taskId, b.taskId, c.taskId],
+    );
+  });
+
+test("a cancelled terminal inspect does not build a result or consume the notice", async (t) => {
+  const f = await running(t);
+  await f.emit("agent_start");
+  const workflow = await gatedNotice(f, "cancelled-inspect");
+  await workflow.finish({ body: "x".repeat(60000) });
+  // A rendered truncated result would read the native session file reference.
+  const historyReference = t.mock.method(f.manager, "getSessionFile");
+  const cancelled = new AbortController();
+  const inspecting = f.tool("shepard_inspect", { taskId: workflow.taskId }, cancelled.signal);
+  cancelled.abort();
+  await assert.rejects(inspecting, { name: "AbortError" });
+  assert.equal(historyReference.mock.callCount(), 0);
+  await f.emit("agent_settled");
+  assert.deepEqual(noticeIds(f), [workflow.taskId]);
+});
+
+for (const boundary of ["branch", "shutdown", "replacement", "replacement after teardown failure"] as const)
+  test(`pending workflow notices are not replayed after ${boundary}`, async (t) => {
+    const f = await running(t);
+    const before = f.manager.getLeafId()!;
+    await f.emit("agent_start");
+    const workflow = await gatedNotice(f, "pending");
+    await workflow.finish();
+    const after = f.manager.getLeafId()!;
+    if (boundary === "branch") f.manager.branch(before); // Actual leaf changes before Shepard's post-tree handler.
+    if (boundary === "shutdown") await f.emit("session_shutdown", { reason: "quit" });
+    if (boundary === "replacement after teardown failure") {
+      const dispose = Runtime.prototype.dispose;
+      t.mock.method(
+        Runtime.prototype,
+        "dispose",
+        async function (this: Runtime) {
+          await dispose.call(this);
+          throw new Error("old endpoint disposal failed");
+        },
+        { times: 1 },
+      );
+    }
+    if (boundary.startsWith("replacement")) await f.emit("session_start");
+    if (boundary === "replacement after teardown failure")
+      assert.match(f.diagnostics.join("\n"), /teardown.*old endpoint disposal failed/);
+    await f.emit("agent_settled");
+    assert.deepEqual(noticeIds(f), []);
+    if (boundary === "branch") {
+      f.manager.branch(after);
+      await f.emit("session_tree");
+    }
+    if (boundary === "shutdown") await f.emit("session_start");
+    await f.emit("agent_settled");
+    assert.deepEqual(noticeIds(f), []);
+    assert.equal(
+      ((await f.tool("shepard_inspect", { taskId: workflow.taskId })).details as TaskDetail).status,
+      "completed",
+    );
+  });
+
 test("oversized progress preserves notification routing outside the payload", async (t) => {
   const f = await running(t),
     message = "x".repeat(60000);
@@ -763,6 +1053,7 @@ for (const operation of ["reply", "interrupt"] as const)
       cancelQuestion: () => ({}),
       reply: operation === "reply" ? held.wait : () => ({}),
       abort: operation === "interrupt" ? held.wait : () => ({}),
+      shutdown: () => ({}),
     };
     const peer = await connect(f.launch, methods, new AbortController().signal);
     t.after(() => peer.dispose());
@@ -1266,6 +1557,7 @@ test("historical references do not manufacture execution and recovered close own
 });
 test("a hidden workflow result cannot be accepted without required outcome recording", async (t) => {
   const f = await running(t);
+  await f.emit("agent_start");
   const { invoked, module } = await invokeWorkflow(
     f,
     "hidden-result",
@@ -1279,6 +1571,8 @@ test("a hidden workflow result cannot be accepted without required outcome recor
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(branchIds(f.manager), before);
   f.manager.branch(retained);
+  await f.emit("agent_settled");
+  assert.deepEqual(noticeIds(f), []);
   const task = (await f.tool("shepard_inspect", invoked)).details as TaskDetail;
   assert.ok(task.status === "failed" && /absent/.test(task.error));
   assert.equal("result" in task, false);

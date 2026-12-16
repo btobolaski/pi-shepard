@@ -28,6 +28,7 @@ const childMethods: ChildMethods = {
   assign: () => ({}),
   guidance: () => ({}),
   abort: () => ({}),
+  shutdown: () => ({}),
   reply: () => ({}),
   cancelQuestion: () => ({}),
 };
@@ -42,6 +43,7 @@ const parentCalls: { [K in Exclude<keyof ParentMethods, "hello">]: Parameters<Pa
   complete: { response: "stale response" },
   failure: { error: "stale failure" },
   interrupted: {},
+  exiting: {},
 };
 async function setup(t: test.TestContext, parentSessionId = "parent") {
   const f = await fixture(t, { delay: true });
@@ -175,7 +177,7 @@ test("cleanup failure is not reported as another server disconnection", async (t
   server().emit("error", new Error("server fault"));
   await until(() => f.diagnostics.length > 0);
   assert.match(f.runtime.get(f.id).diagnostic ?? "", /server fault/);
-  assert.deepEqual(f.diagnostics, ["Shepard endpoint cleanup failed: cleanup fault"]);
+  assert.deepEqual(f.diagnostics, ["Shepard endpoint cleanup failed for task " + f.id + ": cleanup fault"]);
   const disposal = f.owner.dispose();
   try {
     await assert.rejects(disposal, /cleanup fault/);
@@ -233,6 +235,8 @@ test("role method tables reject inherited methods and invalid application payloa
   for (const method of ["toString", "constructor", "__proto__", "abort"])
     await assert.rejects(peer.rpc.$callRaw({ method, args: [{}] }), /not found/);
   await assert.rejects(peer.rpc.progress({ message: 3 } as never), /Invalid Shepard operation payload: progress/);
+  await assert.rejects(peer.rpc.exiting({ reason: "quit" } as never), /Invalid Shepard operation payload: exiting/);
+  await assert.rejects(f.owner.connection().shutdown(null as never), /Invalid Shepard operation payload: shutdown/);
   const socket = createConnection(f.binding.endpoint);
   const candidate = socketRpc<ParentMethods>(socket, childMethods);
   t.after(() => candidate.dispose());

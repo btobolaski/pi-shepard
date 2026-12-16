@@ -5,12 +5,12 @@ import { syncBuiltinESMExports } from "node:module";
 import { setTimeout as delay } from "node:timers/promises";
 import { createConnection, Server } from "node:net";
 import { once } from "node:events";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { parseArgs } from "@earendil-works/pi-coding-agent";
 
-import { connect, type ChildMethods } from "../src/bridge.ts";
+import { connect, type ChildMethods, type ParentMethods } from "../src/bridge.ts";
 import { childExtension } from "../src/child.ts";
 import { Herdr, type NativeAdapter } from "../src/herdr.ts";
 import { terminal, errorText, type TaskDetail, type TaskRecord } from "../src/types.ts";
@@ -251,7 +251,7 @@ test("startup failure is not replaced by a simultaneous cleanup failure", async 
     task = await f.settled(id);
   assert.ok(task.status === "failed");
   assert.equal(task.error, "causal startup failure");
-  assert.deepEqual(f.diagnostics, ["Shepard endpoint cleanup failed: secondary cleanup failure"]);
+  assert.deepEqual(f.diagnostics, ["Shepard endpoint cleanup failed for task " + id + ": secondary cleanup failure"]);
   const disposal = f.runtime.dispose();
   try {
     await assert.rejects(disposal, /secondary cleanup failure/);
@@ -820,7 +820,7 @@ test("direct and workflow busy starts share admission but have independent panes
   );
   const direct = await f.runtime.start("test", "direct busy assignment");
   const { id: workflow } = await f.workflow(
-    'export default async ctx=>{const child=await ctx.run("one",{agent:"test",prompt:"workflow busy assignment"});return {response:child.response};};',
+    'export const retainChildren=true;export default async ctx=>{const child=await ctx.run("one",{agent:"test",prompt:"workflow busy assignment"});return {response:child.response};};',
   );
   await until(() => f.runtime.get(workflow).children.length === 1 && "sessionFile" in f.runtime.get(direct));
   const nested = f.runtime.get(workflow).children[0];
@@ -901,7 +901,8 @@ async function coreRuntime(
   const connectPi = f.panes.open;
   const inputs = new Map<string, Parameters<NativeAdapter["open"]>[0]>();
   const tui = t.mock.fn(async () => assert.fail("core never invokes the TUI launcher"));
-  const core = t.mock.fn(async (_program: string, _args: string[], input: string) => {
+  const core = t.mock.fn(async (_program: string, _args: string[], input: string, timeout: number) => {
+    assert.equal(timeout, 35_000);
     const { method, params } = JSON.parse(input);
     assert.equal(method, "terminal.run");
     const { taskId } = JSON.parse(params.env.SHEPARD_BINDING);
@@ -929,7 +930,7 @@ async function coreRuntime(
     return herdr.open(input, owned);
   });
   t.after(() => assert.equal(tui.mock.callCount(), 0));
-  return { ...f, runs, core };
+  return { ...f, runs, core, herdr };
 }
 
 test("excluding the permission provider does not dispatch or retry without exact-session readiness", async (t) => {
@@ -986,7 +987,7 @@ test("core direct and queued workflow children dispatch once after native startu
   const f = await coreRuntime(t, { limit: 1, permissionDelay: true });
   const direct = await f.runtime.start("test", "direct core assignment");
   const { id: workflow } = await f.workflow(
-    'export default async ctx=>{const child=await ctx.run("one",{agent:"test",prompt:"workflow core assignment"});return {response:child.response};};',
+    'export const retainChildren=true; export default async ctx=>{const child=await ctx.run("one",{agent:"test",prompt:"workflow core assignment"});return {response:child.response};};',
   );
   await until(
     () => f.runtime.get(workflow).children.length === 1 && f.runs.has(direct) && f.releasePermission.has(direct),
@@ -1028,6 +1029,805 @@ test("core direct and queued workflow children dispatch once after native startu
   assert.deepEqual(f.closed, []);
 });
 
+for (const [scenario, reply, expected] of [
+  ["missing result", null, /no terminal result/],
+  ["missing state", { state: undefined }, /malformed terminal state/],
+  ["wrong address", { address: "t8", state: "finished" }, /address mismatch/],
+] as const)
+  test(`core shutdown probe rejects ${scenario}`, async (t) => {
+    const pane = t.mock.fn(async () => assert.fail("core must not call the TUI CLI"));
+    const owned = { address: "t7", labels: { "shepard.task": "child" }, state: "finished" };
+    const core = t.mock.fn(async (program: string, args: string[], input: string, timeout: number) => {
+      assert.equal(program, "hc");
+      assert.deepEqual(args, ["connect"]);
+      assert.deepEqual(JSON.parse(input), {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "terminal.get",
+        params: { terminal: "t7" },
+      });
+      assert.equal(timeout, 1000);
+      return JSON.stringify({ jsonrpc: "2.0", id: 1, result: reply && { ...owned, ...reply } });
+    });
+    const herdr = new Herdr(pane, { terminal: "t1" }, core);
+    await assert.rejects(herdr.probeShutdown({ kind: "terminal", id: "t7", open: true }, "child", 1000), expected);
+    assert.equal(core.mock.callCount(), 1);
+    assert.equal(pane.mock.callCount(), 0);
+  });
+
+async function waitForRemovedEndpoint(path: string) {
+  await until(() =>
+    fs.stat(path).then(
+      () => false,
+      (error) => error.code === "ENOENT",
+    ),
+  );
+}
+
+test(
+  "core shutdown hook receives its bridge reply before core can confirm process exit",
+  { timeout: 5000 },
+  async (t) => {
+    const exit = deferred(t),
+      acknowledgement = deferred(t);
+    const f = await coreRuntime(t);
+    t.mock.method(f.panes, "probeShutdown", f.herdr.probeShutdown.bind(f.herdr));
+    t.mock.method(f.panes, "close", f.herdr.close.bind(f.herdr));
+    const { id: workflow } = await f.workflow(`
+      export default async ctx => ({ response: (await ctx.run("one", {agent:"test", prompt:"work"})).response });
+    `);
+    await until(() => f.runtime.get(workflow).children.length === 1);
+    const id = f.runtime.get(workflow).children[0];
+    await until(() => f.runs.has(id));
+    f.runs.get(id)!.release();
+    const { child } = await f.running(id);
+    await child.emit("agent_start");
+    let clock = 0;
+    t.mock.method(performance, "now", () => clock);
+    let first = true;
+    const get = t.mock.fn(async (_program: string, _args: string[], input: string) => {
+      assert.equal(JSON.parse(input).method, "terminal.get");
+      const state = first ? "live" : "finished";
+      first = false;
+      await exit.gate;
+      if (state === "finished") clock = 35_001;
+      return JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        result: { address: "t7", labels: { "shepard.task": id }, state },
+      });
+    });
+    f.core.mock.mockImplementation(get);
+    const methods = f.runtime.connection(id).$functions as Pick<ParentMethods, "complete">;
+    const complete = methods.complete;
+    // Accept the task through the real binding but hold the completion RPC reply before it goes on the wire.
+    t.mock.method(methods, "complete", async (...args: Parameters<typeof complete>) => {
+      const accepted = complete(...args);
+      await acknowledgement.gate;
+      return accepted;
+    });
+    const endpoint = dirname(f.bindings.get(id)!.endpoint);
+    let acknowledged = false;
+    const completing = child.tool("shepard_complete", { response: "first result" }).then((result) => {
+      acknowledged = true;
+      return result;
+    });
+    void completing.catch(() => {});
+    const report = await f.settled(workflow);
+    assert.ok(report.kind === "workflow" && report.status === "completed");
+    assert.deepEqual(report.result, { response: "first result" });
+    await until(() => child.shutdownRequests() === 1);
+    assert.equal(acknowledged, false);
+    assert.equal(get.mock.callCount(), 0);
+    assert.equal(child.shutdownFinished(), undefined);
+    assert.ok(await fs.stat(endpoint));
+    acknowledgement.release();
+    assert.equal((await completing).terminate, true);
+    assert.equal(child.shutdownFinished(), undefined);
+    await child.emit("agent_settled");
+    await child.shutdownFinished();
+    await until(() => get.mock.callCount() === 1);
+    const beforeExit = f.runtime.get(id);
+    assert.ok(beforeExit.kind === "child" && beforeExit.resource?.open);
+    assert.ok(await fs.stat(endpoint));
+    exit.release();
+    await waitForRemovedEndpoint(endpoint);
+    assert.equal(get.mock.callCount(), 2);
+    const result = f.runtime.get(id);
+    assert.ok(result.kind === "child" && result.status === "completed" && result.response === "first result");
+    assert.deepEqual(result.resource, { kind: "terminal", id: "t7", open: false });
+    assert.ok(await fs.stat(join(f.host.instructionDirectory, id + ".md")));
+    assert.deepEqual(f.restore().get(id).status, "completed");
+    assert.equal(f.diagnostics.length, 1);
+    assert.ok(f.diagnostics[0].includes(id));
+    assert.match(f.diagnostics[0], /native closure confirmed.*observation timed out/);
+  },
+);
+
+async function workflowChild(f: Awaited<ReturnType<typeof fixture>>) {
+  const { id } = await f.workflow(`export default async ctx => ({
+    response: (await ctx.run('child', {agent:'test', prompt:'work'})).response
+  });`);
+  await until(() => f.runtime.get(id).children.length === 1);
+  return f.running(f.runtime.get(id).children[0]);
+}
+
+async function coreWorkflowChild(f: Awaited<ReturnType<typeof coreRuntime>>) {
+  const starting = workflowChild(f);
+  await until(() => f.runs.size === 1);
+  f.runs.values().next().value!.release();
+  return starting;
+}
+
+for (const automaticFirst of [true, false])
+  test(`failed explicit core close does not erase independent closure (automatic first: ${automaticFirst})`, async (t) => {
+    const automatic = deferred(t),
+      explicit = deferred(t);
+    const f = await coreRuntime(t);
+    t.mock.method(f.panes, "probeShutdown", f.herdr.probeShutdown.bind(f.herdr));
+    t.mock.method(f.panes, "close", f.herdr.close.bind(f.herdr));
+    const { id } = await coreWorkflowChild(f);
+    const endpoint = f.bindings.get(id)!.endpoint;
+    let lookups = 0;
+    f.core.mock.mockImplementation(async (_program, _args, input) => {
+      const { method, params } = JSON.parse(input);
+      assert.equal(method, "terminal.get");
+      assert.deepEqual(params, { terminal: "t7" });
+      if (++lookups === 1) {
+        await automatic.gate;
+        return JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          result: { address: "t7", labels: { "shepard.task": id }, state: "finished" },
+        });
+      }
+      await explicit.gate;
+      return JSON.stringify({ jsonrpc: "2.0", id: 1, error: { data: { kind: "unavailable" } } });
+    });
+    await f.complete(id, "immutable");
+    await until(() => lookups === 1);
+    assert.ok((await fs.stat(endpoint)).isSocket());
+    const failed = assert.rejects(f.runtime.control(id, "close"), /ownership unconfirmed.*unavailable/);
+    void failed.catch(() => {});
+    await until(() => lookups === 2);
+    const closed = () => {
+      const task = f.runtime.get(id);
+      return task.kind === "child" && task.resource?.open === false;
+    };
+    if (automaticFirst) {
+      automatic.release();
+      await until(closed);
+      explicit.release();
+      await failed;
+    } else {
+      explicit.release();
+      await failed;
+      assert.equal(closed(), false, "the failed explicit attempt has no closure evidence");
+      assert.match(f.runtime.get(id).diagnostic!, /Native close unconfirmed/);
+      automatic.release();
+      await until(closed);
+    }
+    await waitForRemovedEndpoint(endpoint);
+    assertCompleted(f.runtime, id, "immutable");
+    assert.ok(closed());
+    assert.equal(lookups, 2);
+    assert.deepEqual(f.diagnostics, []);
+    const replayed = f.restore().get(id);
+    assert.ok(replayed.kind === "child" && replayed.resource?.open === false);
+    assert.doesNotMatch(replayed.diagnostic ?? "", /Native close unconfirmed/);
+  });
+
+test("a live core terminal is probed promptly, with increasing delays inside one budget", async (t) => {
+  const retry = deferred(t);
+  const f = await coreRuntime(t);
+  t.mock.method(f.panes, "probeShutdown", f.herdr.probeShutdown.bind(f.herdr));
+  const { id } = await coreWorkflowChild(f);
+  let clock = 0;
+  t.mock.method(performance, "now", () => clock);
+  const timeouts: number[] = [];
+  f.core.mock.mockImplementation(async (_program, _args, input, timeout) => {
+    assert.equal(JSON.parse(input).method, "terminal.get");
+    timeouts.push(timeout);
+    if (timeouts.length === 1) await retry.gate;
+    return JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      result: { address: "t7", labels: { "shepard.task": id }, state: "live" },
+    });
+  });
+  await f.complete(id);
+  await until(() => timeouts.length === 1);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  retry.release();
+  const turn = () => new Promise<void>((resolve) => setImmediate(resolve));
+  await turn();
+  const advance = async (ms: number) => {
+    clock += ms;
+    t.mock.timers.tick(ms);
+    await turn();
+  };
+  assert.deepEqual(timeouts, [35000]);
+  await advance(100);
+  assert.deepEqual(timeouts, [35000, 34900]);
+  await advance(199);
+  assert.deepEqual(timeouts, [35000, 34900]);
+  await advance(1);
+  assert.deepEqual(timeouts, [35000, 34900, 34700]);
+  await advance(34700);
+  assert.equal(timeouts.length, 3);
+  assert.deepEqual(f.closed, []);
+  assert.match(f.diagnostics.join("\n"), /timed out/);
+  const task = f.runtime.get(id);
+  assert.ok(task.kind === "child" && task.resource?.open);
+});
+
+const shellForeground = {
+  shell_pid: 20,
+  foreground_process_group_id: 20,
+  foreground_processes: [{ pid: 20, name: "sh" }],
+};
+const piForeground = { foreground_process_group_id: 21, foreground_processes: [{ pid: 21, name: "pi" }] };
+for (const [scenario, processInfo, probes, expires, expected, endpointReleased] of [
+  ["shell returns after Pi exits", {}, 2, false, undefined, true],
+  ["shell confirmed at expiry", {}, 1, true, /timed out/, true],
+  [
+    "new foreground job",
+    { foreground_process_group_id: 22, foreground_processes: [{ pid: 22, name: "job" }] },
+    2,
+    true,
+    /timed out/,
+    false,
+  ],
+  ["another process in shell group", { foreground_processes: [{ pid: 20 }, { pid: 22 }] }, 2, true, /timed out/, false],
+  ["shell is not the foreground process", { foreground_processes: [{ pid: 22 }] }, 2, true, /timed out/, false],
+  [
+    "native command timeout before observation expiry",
+    Object.assign(new Error("Command failed"), { killed: true, signal: "SIGTERM", code: null }),
+    1,
+    false,
+    /pane process-info command timed out/,
+    false,
+  ],
+  [
+    "independent native command failure at expiry",
+    Object.assign(new Error("Native pane inquiry failed"), { killed: true, signal: "SIGKILL", code: null }),
+    1,
+    true,
+    /Native pane inquiry failed/,
+    false,
+  ],
+  ["missing process info", null, 1, false, /Missing Herdr pane process information/, false],
+  ["missing list", { foreground_processes: undefined }, 1, false, /Incomplete/, false],
+  ["wrong pane", { pane_id: "different-pane" }, 1, false, /identity mismatch/, false],
+] as const)
+  test(`TUI graceful observation offline: ${scenario}`, async (t) => {
+    const f = await fixture(t);
+    const { id, child } = await workflowChild(f);
+    const paneId = "pane-" + id;
+    const endpoint = f.bindings.get(id)!.endpoint;
+    let clock = 0,
+      checks = 0;
+    t.mock.method(performance, "now", () => clock);
+    const expiry = new AbortController();
+    const nativeTimeout = AbortSignal.timeout;
+    t.mock.method(AbortSignal, "timeout", (ms: number) => (ms === 35_000 ? expiry.signal : nativeTimeout(ms)));
+    const command = t.mock.fn(async (args: string[], options?: { timeout: number }) => {
+      assert.equal(child.shutdownRequests(), 1);
+      if (args[1] === "close") {
+        assert.equal(options, undefined);
+        assert.deepEqual(args, ["pane", "close", paneId]);
+        return {};
+      }
+      assert.deepEqual(args, ["pane", "process-info", "--pane", paneId]);
+      assert.equal(options?.timeout, 35_000 - clock);
+      const atPi = scenario === "shell returns after Pi exits" && checks === 0;
+      checks++;
+      clock = expires && checks === probes ? 35_000 : clock + 1000;
+      if (processInfo instanceof Error) {
+        if (expires) expiry.abort();
+        throw processInfo;
+      }
+      return {
+        result: {
+          type: "pane_process_info",
+          process_info:
+            processInfo === null
+              ? undefined
+              : { pane_id: paneId, ...shellForeground, ...(atPi ? piForeground : processInfo) },
+        },
+      };
+    });
+    const herdr = new Herdr(command);
+    t.mock.method(f.panes, "probeShutdown", herdr.probeShutdown.bind(herdr));
+    t.mock.method(f.panes, "close", herdr.close.bind(herdr));
+    if (scenario === "missing process info") t.mock.timers.enable({ apis: ["setTimeout"] });
+    await f.complete(id);
+    await until(() => {
+      const task = f.runtime.get(id);
+      return expected ? f.diagnostics.length > 0 : task.kind === "child" && task.resource?.open === false;
+    });
+    if (scenario === "missing process info") {
+      clock += 200;
+      t.mock.timers.tick(200);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(f.diagnostics.length, 1);
+    }
+    const result = f.runtime.get(id);
+    assert.ok(result.kind === "child" && result.status === "completed");
+    assert.equal(result.resource?.open, !!expected);
+    assert.equal(checks, probes);
+    assert.equal(command.mock.callCount(), probes + (expected ? 0 : 1));
+    if (expected) {
+      assert.equal(f.diagnostics.length, 1);
+      assert.ok(f.diagnostics[0].includes(id));
+      assert.match(f.diagnostics[0], expected);
+    } else assert.deepEqual(f.diagnostics, []);
+    if (endpointReleased) await waitForRemovedEndpoint(dirname(endpoint));
+    else assert.ok((await fs.stat(endpoint)).isSocket());
+  });
+
+test("TUI cleanup does not trust Windows' synthetic foreground group", async (t) => {
+  const command = t.mock.fn(async () => assert.fail("synthetic group is not native evidence"));
+  const herdr = new Herdr(command, { env: "1", pane: "parent", workspace: "test" });
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+  try {
+    await assert.rejects(
+      herdr.probeShutdown({ kind: "pane", id: "child-pane", open: true }, "child", 1000),
+      /does not report a native pane foreground group/,
+    );
+    assert.equal(command.mock.callCount(), 0);
+  } finally {
+    Object.defineProperty(process, "platform", platform);
+  }
+});
+
+for (const fail of [false, true])
+  test(`explicit caller joins one automatic pane close (native failure: ${fail})`, async (t) => {
+    const closing = deferred(t);
+    const f = await fixture(t);
+    const { id } = await workflowChild(f);
+    let clock = 0;
+    t.mock.method(performance, "now", () => clock);
+    const pane = t.mock.fn(async (args: string[], options?: { timeout: number }) => {
+      if (args[1] === "process-info") {
+        clock = 34_999.5;
+        return { result: { type: "pane_process_info", process_info: { pane_id: "pane-" + id, ...shellForeground } } };
+      }
+      assert.deepEqual(args, ["pane", "close", "pane-" + id]);
+      assert.equal(options, undefined, "use the regular native command timeout");
+      await closing.gate;
+      if (fail) throw new Error("shared native pane close failed");
+      return {};
+    });
+    const herdr = new Herdr(pane);
+    t.mock.method(f.panes, "probeShutdown", herdr.probeShutdown.bind(herdr));
+    t.mock.method(f.panes, "close", herdr.close.bind(herdr));
+    await f.complete(id);
+    await until(() => pane.mock.callCount() === 2);
+    const explicit = f.runtime.control(id, "close");
+    clock = 35_001;
+    closing.release();
+    if (fail) {
+      await assert.rejects(explicit, /shared native pane close failed/);
+      await until(() => f.diagnostics.length === 1);
+      assert.match(f.diagnostics[0], /shared native pane close failed/);
+      for (const task of [f.runtime.get(id), f.restore().get(id)]) {
+        assert.ok(task.kind === "child" && task.resource?.open);
+        assert.match(task.diagnostic!, /Native close unconfirmed: shared native pane close failed/);
+      }
+    } else {
+      const result = await explicit;
+      assert.ok(result.kind === "child" && result.resource?.open === false);
+    }
+    assert.equal(pane.mock.callCount(), 2);
+  });
+
+for (const boundary of ["reload", "resume", "disconnect", "shutdown request fails"] as const)
+  test(`graceful cleanup keeps the resource open without a quit indication: ${boundary}`, async (t) => {
+    const f = await fixture(t);
+    const { id, child } = await workflowChild(f);
+    await child.emit("agent_start");
+    const endpoint = dirname(f.bindings.get(id)!.endpoint);
+    if (boundary === "shutdown request fails")
+      t.mock.method(child.ctx, "shutdown", () => {
+        throw new Error("native shutdown unavailable");
+      });
+    const observe = t.mock.method(f.panes, "probeShutdown");
+    await f.complete(id);
+    if (boundary !== "shutdown request fails") await until(() => child.shutdownRequests() === 1);
+    if (boundary === "reload" || boundary === "resume") await child.emit("session_shutdown", { reason: boundary });
+    if (boundary === "disconnect") f.runtime["live"].get(id)!.binding!.channel!.dispose();
+    await until(() => f.diagnostics.length > 0);
+    assert.equal(observe.mock.callCount(), 0);
+    assert.deepEqual(f.closed, []);
+    assert.ok(await fs.stat(endpoint));
+    const task = f.runtime.get(id);
+    assert.ok(task.kind === "child" && task.status === "completed" && task.resource?.open);
+    assert.equal(f.diagnostics.length, 1);
+    assert.ok(f.diagnostics[0].includes(id));
+    assert.match(
+      f.diagnostics[0],
+      boundary === "shutdown request fails" ? /native shutdown unavailable/ : /binding.*lost|endpoint disconnected/,
+    );
+  });
+
+async function replaceCleanupBinding(t: test.TestContext, f: Awaited<ReturnType<typeof fixture>>, id: string) {
+  const binding = f.bindings.get(id)!;
+  const replacement = fakePi(binding);
+  const sessionFile = "/native/replacement.jsonl";
+  t.mock.method(replacement.ctx.sessionManager, "getSessionFile", () => sessionFile);
+  const original = f.runtime.get(id);
+  assert.ok(original.kind === "child" && original.sessionFile !== sessionFile);
+  childExtension(replacement.pi, binding, async () => fakePermissions(binding).provider);
+  await replacement.emit("session_start");
+  await until(() => {
+    const task = f.runtime.get(id);
+    return task.kind === "child" && task.sessionFile === sessionFile;
+  });
+  t.after(() => replacement.emit("session_shutdown", { reason: "reload" }));
+  return replacement;
+}
+
+for (const boundary of ["replacement", "retirement", "explicit close", "explicit close fails"] as const)
+  test(`graceful observation stops at ${boundary} and joins in-flight native work`, async (t) => {
+    const probe = deferred(t);
+    const f = await fixture(t);
+    const { id, child } = await workflowChild(f);
+    const observe = t.mock.method(f.panes, "probeShutdown", () => probe.gate.then(() => true));
+    const close = t.mock.method(f.panes, "close", async () => {
+      if (boundary === "explicit close fails") throw new Error("explicit attempt failed");
+    });
+    await f.complete(id);
+    await until(() => observe.mock.callCount() === 1);
+    await child.shutdownFinished();
+    const explicit = boundary.startsWith("explicit");
+    const replacement = boundary === "replacement" ? await replaceCleanupBinding(t, f, id) : undefined;
+    if (boundary === "explicit close") await f.runtime.control(id, "close");
+    if (boundary === "explicit close fails")
+      await assert.rejects(f.runtime.control(id, "close"), /explicit attempt failed/);
+    let retired = false;
+    const retiring = replacement
+      ? undefined
+      : f.runtime.dispose().then(() => {
+          retired = true;
+        });
+    if (retiring) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(retired, false, "retirement joins the native observation even after explicit disposal");
+    }
+    assert.equal(close.mock.callCount(), explicit ? 1 : 0);
+    probe.release();
+    if (replacement) await until(() => f.diagnostics.length > 0);
+    await retiring;
+    assert.equal(close.mock.callCount(), explicit ? 1 : 0);
+    const task = f.runtime.get(id);
+    assert.ok(task.kind === "child" && task.status === "completed");
+    assert.equal(task.resource?.open, boundary !== "explicit close");
+    if (replacement) {
+      assert.ok(f.diagnostics.some((message) => message.includes(id) && /binding.*replaced/.test(message)));
+      await f.runtime.send(id, "continue after observation");
+      assert.deepEqual(replacement.messages, ["continue after observation"]);
+      assert.ok((await fs.stat(f.bindings.get(id)!.endpoint)).isSocket());
+    }
+  });
+
+for (const matches of [true, false])
+  test(`core observation with a replacement binding checks native ownership (matches: ${matches})`, async (t) => {
+    const probe = deferred(t);
+    const f = await coreRuntime(t);
+    t.mock.method(f.panes, "probeShutdown", f.herdr.probeShutdown.bind(f.herdr));
+    const { id } = await coreWorkflowChild(f);
+    const endpoint = f.bindings.get(id)!.endpoint;
+    const lookup = t.mock.fn(async (_program: string, _args: string[], input: string) => {
+      assert.equal(JSON.parse(input).method, "terminal.get");
+      await probe.gate;
+      return JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        result: { address: "t7", labels: { "shepard.task": matches ? id : "other" }, state: "finished" },
+      });
+    });
+    f.core.mock.mockImplementation(lookup);
+    await f.complete(id, "immutable");
+    await until(() => lookup.mock.callCount() === 1);
+    const replacement = await replaceCleanupBinding(t, f, id);
+    probe.release();
+    if (matches) {
+      await waitForRemovedEndpoint(dirname(endpoint));
+      assert.deepEqual(f.diagnostics, []);
+    } else {
+      await until(() => f.diagnostics.length > 0);
+      assert.match(f.diagnostics[0], /task label or terminal address mismatch/);
+      await f.runtime.send(id, "continue after mismatch");
+      assert.deepEqual(replacement.messages, ["continue after mismatch"]);
+      assert.ok((await fs.stat(endpoint)).isSocket());
+    }
+    const task = f.runtime.get(id);
+    assert.ok(task.kind === "child" && task.status === "completed" && task.response === "immutable");
+    assert.deepEqual(task.resource, { kind: "terminal", id: "t7", open: !matches });
+    assert.equal(lookup.mock.callCount(), 1);
+    assert.deepEqual(f.closed, []);
+  });
+
+for (const outcome of ["failed close", "confirmed close", "confirmed close after expiry"] as const)
+  test(`automatic ${outcome} respects replacement binding authority`, async (t) => {
+    const closing = deferred(t);
+    const f = await fixture(t);
+    const { id } = await workflowChild(f);
+    const endpoint = f.bindings.get(id)!.endpoint;
+    let clock = 0;
+    t.mock.method(performance, "now", () => clock);
+    const nativeClose = f.panes.close;
+    const close = t.mock.method(f.panes, "close", async (...args: Parameters<typeof nativeClose>) => {
+      await closing.gate;
+      if (outcome === "failed close") throw new Error("native pane close failed");
+      await nativeClose(...args);
+    });
+    await f.complete(id, "immutable");
+    await until(() => close.mock.callCount() === 1);
+    const replacement = await replaceCleanupBinding(t, f, id);
+    if (outcome === "confirmed close after expiry") clock = 35_000;
+    closing.release();
+    if (outcome === "failed close") {
+      await until(() => f.diagnostics.length > 0);
+      await f.runtime.send(id, "continue with the replacement");
+      assert.deepEqual(replacement.messages, ["continue with the replacement"]);
+      assert.ok(f.diagnostics.some((message) => message.includes(id) && /native pane close failed/.test(message)));
+    } else {
+      await until(() => f.closed.length === 1);
+      await waitForRemovedEndpoint(dirname(endpoint));
+      assert.deepEqual(f.diagnostics, []);
+    }
+    assertCompleted(f.runtime, id, "immutable");
+    const task = f.runtime.get(id);
+    assert.ok(task.kind === "child");
+    assert.equal(task.resource?.open, outcome === "failed close");
+    if (outcome === "failed close") assert.ok((await fs.stat(endpoint)).isSocket());
+    assert.equal(close.mock.callCount(), 1);
+  });
+
+test("an automatic pane close timeout reaches the operator but not task history", async (t) => {
+  const reply = deferred(t);
+  const f = await fixture(t);
+  const { id, child } = await workflowChild(f);
+  const endpoint = f.bindings.get(id)!.endpoint;
+  t.mock.method(child.ctx, "abort", () => {
+    throw new Error("prior abort failure");
+  });
+  await f.runtime.control(id, "interrupt");
+  const paneId = "pane-" + id;
+  let clock = 0;
+  t.mock.method(performance, "now", () => clock);
+  const command = t.mock.fn(async (args: string[], options?: { timeout: number }) => {
+    if (args[1] === "process-info")
+      return { result: { type: "pane_process_info", process_info: { pane_id: paneId, ...shellForeground } } };
+    assert.deepEqual(args, ["pane", "close", paneId]);
+    assert.equal(options, undefined, "pane close keeps its ordinary native timeout");
+    await reply.gate;
+    throw Object.assign(new Error("Command failed"), { killed: true, signal: "SIGTERM", code: null });
+  });
+  const herdr = new Herdr(command);
+  t.mock.method(f.panes, "probeShutdown", herdr.probeShutdown.bind(herdr));
+  t.mock.method(f.panes, "close", herdr.close.bind(herdr));
+  await f.complete(id, "immutable");
+  await until(() => command.mock.callCount() === 2);
+  const before = f.runtime.get(id).diagnostic;
+  assert.match(before!, /prior abort failure/);
+  const history = structuredClone(f.history);
+  clock = 35_001;
+  reply.release();
+  await waitForRemovedEndpoint(dirname(endpoint));
+  assert.equal(command.mock.callCount(), 2);
+  assert.deepEqual(f.history, history);
+  assert.equal(f.diagnostics.length, 1);
+  assert.ok(f.diagnostics[0].includes(id));
+  assert.match(f.diagnostics[0], /Herdr pane close command timed out/);
+  for (const runtime of [f.runtime, f.restore()]) {
+    assertCompleted(runtime, id, "immutable");
+    const task = runtime.get(id);
+    assert.ok(task.kind === "child" && task.resource?.open);
+    assert.equal(task.diagnostic, before);
+  }
+});
+
+test("graceful cleanup reports endpoint cleanup failure without replacing the task outcome", async (t) => {
+  const server = captureServer(t),
+    nativeClose = Server.prototype.close;
+  const f = await fixture(t);
+  const { id } = await workflowChild(f);
+  const endpoint = dirname(f.bindings.get(id)!.endpoint);
+  const dispose = f.runtime.dispose.bind(f.runtime);
+  t.mock.method(f.runtime, "dispose", () => dispose().catch(() => {}));
+  try {
+    failOnceClose(t, "endpoint cleanup failed");
+    await f.complete(id, "immutable");
+    await until(() => f.diagnostics.length > 0);
+    await assert.rejects(dispose(), /endpoint cleanup failed/);
+    assertCompleted(f.runtime, id, "immutable");
+    const task = f.runtime.get(id);
+    assert.ok(task.kind === "child" && task.resource?.open === false);
+    assert.deepEqual(f.closed, ["pane-" + id]);
+    assert.equal(f.diagnostics.length, 1);
+    assert.ok(f.diagnostics[0].includes(id) && f.diagnostics[0].includes("endpoint cleanup failed"));
+  } finally {
+    await f.runtime.dispose();
+    try {
+      if (server().listening) await new Promise<void>((resolve) => nativeClose.call(server(), () => resolve()));
+    } finally {
+      await fs.rm(endpoint, { force: true, recursive: true });
+    }
+  }
+});
+
+for (const result of [
+  "confirmed pane close",
+  "confirmed terminal exit",
+  "recorded terminal exit",
+  "probe failure",
+] as const)
+  test(`retirement joins automatic cleanup without publishing it: ${result}`, async (t) => {
+    const nativeReply = deferred(t);
+    const recorded = result === "recorded terminal exit";
+    const core = result === "confirmed terminal exit" || recorded ? await coreRuntime(t) : undefined;
+    const f = core ?? (await fixture(t));
+    const { id } = await (core ? coreWorkflowChild(core) : workflowChild(f));
+    let lookups = 0;
+    if (core)
+      core.core.mock.mockImplementation(async (_program, _args, input) => {
+        assert.equal(JSON.parse(input).method, "terminal.get");
+        if (++lookups === 1) await nativeReply.gate;
+        return JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          result: { address: "t7", labels: { "shepard.task": id }, state: "finished" },
+        });
+      });
+    const endpoint = dirname(f.bindings.get(id)!.endpoint);
+    const close = f.panes.close;
+    const closing = t.mock.method(f.panes, "close", async (...args: Parameters<typeof close>) => {
+      if (core) return core.herdr.close(...args);
+      await nativeReply.gate;
+      await close(...args);
+    });
+    const probe =
+      result === "confirmed pane close"
+        ? undefined
+        : t.mock.method(f.panes, "probeShutdown", async (...args: Parameters<NativeAdapter["probeShutdown"]>) => {
+            if (core) return core.herdr.probeShutdown(...args);
+            await nativeReply.gate;
+            throw new Error("native process inquiry failed");
+          });
+    await f.complete(id, "immutable");
+    await until(() => (probe ?? closing).mock.callCount() === 1);
+    if (recorded) {
+      const closed = await f.runtime.control(id, "close");
+      assert.ok(closed.kind === "child" && closed.resource?.open === false);
+      await waitForRemovedEndpoint(endpoint);
+    }
+    const history = structuredClone(f.history),
+      notices = structuredClone(f.notices);
+    let retired = false;
+    const retiring = f.runtime.dispose().then(() => {
+      retired = true;
+    });
+    await waitForRemovedEndpoint(endpoint);
+    assert.equal(retired, false, "after endpoint teardown, retirement still joins the native command");
+    nativeReply.release();
+    await retiring;
+    assert.deepEqual(f.history, history);
+    assert.deepEqual(f.notices, notices);
+    const replay = f.restore();
+    assertCompleted(replay, id, "immutable");
+    const task = replay.get(id);
+    assert.ok(task.kind === "child");
+    assert.equal(task.resource?.open, !recorded);
+    assert.equal(closing.mock.callCount(), result === "confirmed pane close" || recorded ? 1 : 0);
+    if (recorded) assert.deepEqual(f.diagnostics, []);
+    else {
+      assert.equal(f.diagnostics.length, 1);
+      assert.ok(f.diagnostics[0].includes(id));
+      assert.match(
+        f.diagnostics[0],
+        result === "probe failure"
+          ? /native process inquiry failed/
+          : /closure confirmed.*record is stale.*parent retired/,
+      );
+    }
+  });
+
+test("overlapping workflows share two automatic native command slots, not admission or explicit close", async (t) => {
+  const heldProbes = [deferred(t), deferred(t), deferred(t)];
+  const heldClose = deferred(t);
+  const f = await fixture(t, { limit: 1 });
+  const probes: string[] = [],
+    closes: string[] = [],
+    timeouts: number[] = [];
+  let active = 0,
+    peak = 0,
+    clock = 0;
+  t.mock.method(performance, "now", () => clock);
+  async function track(gate?: Promise<void>) {
+    peak = Math.max(peak, ++active);
+    try {
+      await gate;
+    } finally {
+      active--;
+    }
+  }
+  t.mock.method(f.panes, "probeShutdown", async (_resource: unknown, taskId: string, timeout: number) => {
+    const index = probes.length;
+    probes.push(taskId);
+    timeouts.push(timeout);
+    await track(heldProbes[index]?.gate);
+    if (index === 1) throw new Error("native process inquiry failed");
+    return true;
+  });
+  const close = f.panes.close;
+  t.mock.method(f.panes, "close", async (...[resource, taskId]: Parameters<typeof close>) => {
+    if (probes.includes(taskId)) {
+      closes.push(taskId);
+      await track(closes.length === 1 ? heldClose.gate : undefined);
+    }
+    await close(resource, taskId);
+  });
+  async function finish(name: string) {
+    const { id } = await f.workflow(
+      `export default async ctx => {
+      await Promise.all(['a', 'b'].map(step => ctx.run(step, {agent:'test', prompt:step})));
+      return { done: true };
+    }`,
+      name,
+    );
+    await until(() => f.runtime.get(id).children.length === 2);
+    const children = f.runtime.get(id).children;
+    for (const taskId of children) await f.complete(taskId);
+    const workflow = await f.settled(id);
+    assert.ok(workflow.kind === "workflow" && workflow.status === "completed");
+    assert.deepEqual(workflow.result, { done: true });
+    return children;
+  }
+  const first = await finish("first");
+  await until(() => probes.length === 2);
+  const expiry = new AbortController();
+  const nativeTimeout = AbortSignal.timeout;
+  t.mock.method(AbortSignal, "timeout", (ms: number) => (ms === 35_000 ? expiry.signal : nativeTimeout(ms)));
+  const second = await finish("second");
+  for (const id of second) {
+    const child = f.children.get(id)!;
+    await until(() => child.shutdownRequests() === 1);
+    await child.shutdownFinished();
+  }
+  assert.deepEqual(new Set(probes), new Set(first));
+  heldProbes[0].release();
+  await until(() => closes.length === 1);
+  assert.deepEqual(closes, [probes[0]], "confirming probe keeps its slot through pane close");
+  assert.equal(probes.length, 2);
+  const { id: direct } = await f.running();
+  const explicit = await f.runtime.control(direct, "close");
+  assert.ok(explicit.kind === "child" && explicit.resource?.open === false);
+  assert.deepEqual(f.closed, ["pane-" + direct]);
+  clock = 2000;
+  heldProbes[1].release();
+  await until(() => probes.length === 3);
+  assert.ok(second.includes(probes[2]), "a failed probe returned capacity while a pane close held the other slot");
+  assert.deepEqual(timeouts, [35000, 35000, 33000], "waiting for capacity uses the same budget");
+  assert.match(f.diagnostics[0], /native process inquiry failed/);
+  const waiting = second.find((id) => id !== probes[2])!;
+  clock = 35000;
+  expiry.abort();
+  await until(() => f.diagnostics.some((message) => message.includes(waiting) && /timed out/.test(message)));
+  heldProbes[2].release();
+  await until(() => f.diagnostics.some((message) => message.includes(probes[2]) && /timed out/.test(message)));
+  heldClose.release();
+  await until(() => f.closed.length === 2);
+  await f.runtime.dispose();
+  assert.equal(probes.length, 3, "expiry while queued must not start a probe");
+  assert.equal(peak, 2);
+  assert.deepEqual(closes, [probes[0]], "an expired observation cannot authorize a close");
+  assert.deepEqual(f.closed, ["pane-" + direct, "pane-" + probes[0]]);
+});
+
 test("core history replays the tagged resource without rewriting records or projecting pane fields", async (t) => {
   const f = await coreRuntime(t);
   const { id } = await dispatchedCoreChild(f);
@@ -1056,6 +1856,7 @@ test("core launch waits again when a ready bridge is replaced after observation 
         reply: () => ({}),
         cancelQuestion: () => ({}),
         abort: () => ({}),
+        shutdown: () => ({}),
       },
       new AbortController().signal,
     );
@@ -1631,7 +2432,7 @@ test("resource-less close reports failed IPC cleanup without undoing relinquishm
   assert.ok(task.kind === "child" && task.status === "stopped" && task.cause === "close");
   assert.equal(task.resource, undefined);
   assert.match(task.diagnostic!, /closure and process termination are unconfirmed/);
-  assert.ok(f.diagnostics.includes("Shepard endpoint cleanup failed: IPC cleanup failed"));
+  assert.ok(f.diagnostics.includes("Shepard endpoint cleanup failed for task " + id + ": IPC cleanup failed"));
   await f.running(queued);
   assert.deepEqual(f.closed, []);
 });
@@ -1840,6 +2641,7 @@ test("late question registration, reply confirmation, and cancellation cannot re
   const methods: ChildMethods = {
     assign: () => ({}),
     guidance: () => ({}),
+    shutdown: () => ({}),
     abort: () => {
       aborts++;
       return {};

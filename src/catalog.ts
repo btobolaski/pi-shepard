@@ -19,6 +19,7 @@ export interface WorkflowDefinition {
   description: string;
   inputSchema: object | boolean;
   outputSchema: object | boolean;
+  retainChildren: boolean;
   input: ValidateFunction;
   output: ValidateFunction;
   execute: (ctx: WorkflowContext, args: Json) => unknown;
@@ -222,18 +223,23 @@ export class Catalog {
     if (!key.test(name)) throw new Error("workflow name must be kebab-case");
     // Normal Node imports intentionally retain Node's module cache and host authority.
     const module = await import(pathToFileURL(path).href);
-    if (typeof module.description !== "string" || typeof module.default !== "function")
+    const { description, default: execute, inputSchema, outputSchema } = module;
+    if (typeof description !== "string" || typeof execute !== "function")
       throw new Error("workflow requires text description and default function");
-    const input = schema(module.inputSchema),
-      output = schema(module.outputSchema);
+    const input = schema(inputSchema),
+      output = schema(outputSchema);
+    const retainChildren: unknown = module.retainChildren;
+    if (typeof retainChildren !== "boolean" && Object.hasOwn(module, "retainChildren"))
+      throw new Error("workflow retainChildren export must be boolean");
     return {
       name,
-      description: module.description,
-      inputSchema: module.inputSchema,
-      outputSchema: module.outputSchema,
+      description,
+      inputSchema,
+      outputSchema,
+      retainChildren: retainChildren === true,
       input,
       output,
-      execute: module.default,
+      execute,
     };
   }
 }

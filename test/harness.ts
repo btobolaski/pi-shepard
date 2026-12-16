@@ -135,6 +135,9 @@ export function fakePi(binding: Binding) {
   const notifications: { message: unknown; options: unknown }[] = [];
   let idle = true;
   let abortRequests = 0;
+  let shutdownRequests = 0;
+  let shutdown: Promise<unknown> | undefined;
+  const startShutdown = () => (shutdown ??= Promise.resolve().then(() => emit("session_shutdown", { reason: "quit" })));
   let loadout = ["read", "shepard_progress", "shepard_ask", "shepard_complete"];
   const ctx = {
     mode: "tui",
@@ -149,16 +152,28 @@ export function fakePi(binding: Binding) {
     },
     modelRegistry: { hasConfiguredAuth: () => true },
     isIdle: () => idle,
+    signal: undefined,
     abort: () => {
       abortRequests++;
+    },
+    shutdown: () => {
+      shutdownRequests++;
+      if (idle) void startShutdown();
     },
     ui: { notify: (message: string) => diagnostics.push(message) },
   } as unknown as ExtensionContext;
   async function emit(name: string, event: unknown = {}) {
-    if (name === "agent_start") idle = false;
-    else if (name === "agent_settled") idle = true;
+    if (name === "agent_start") {
+      idle = false;
+      ctx.signal = new AbortController().signal;
+    } else if (name === "agent_settled") {
+      idle = true;
+      ctx.signal = undefined;
+    }
     const results: unknown[] = [];
     for (const handler of handlers.get(name) ?? []) results.push(await handler(event, ctx));
+    if (name === "agent_end") ctx.signal = undefined;
+    if (name === "agent_settled" && shutdownRequests) void startShutdown();
     return results;
   }
   const pi = {
@@ -196,6 +211,8 @@ export function fakePi(binding: Binding) {
     tool,
     loadout: () => loadout,
     abortRequests: () => abortRequests,
+    shutdownRequests: () => shutdownRequests,
+    shutdownFinished: () => shutdown,
     idle: () => emit("agent_settled"),
   };
 }

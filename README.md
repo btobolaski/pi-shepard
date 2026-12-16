@@ -18,7 +18,8 @@ Shepard does not install, upgrade, or edit the permission package.
   environment-based configuration where the core daemon can see it. Shepard supports local core terminals only.
 - **Herdr TUI:** Otherwise, the parent needs `HERDR_ENV=1` and nonempty `HERDR_PANE_ID` and `HERDR_WORKSPACE_ID`. The
   `herdr` CLI must support `tab create --workspace <id> --cwd <path> --env <KEY=VALUE> --no-focus` (repeatable `--env`)
-  and return `result.root_pane.pane_id` as a string, as observed in Herdr 0.9.5. Core is not required.
+  and return `result.root_pane.pane_id` as a string, as observed in Herdr 0.9.5. Automatic cleanup also needs
+  `herdr pane process-info --pane <id>` with native foreground process evidence. Core is not required.
 
 Catalog access needs neither host. Missing parent identity fails at admission before bridge setup. Native failures never
 fall back to another host, workspace or pane layout.
@@ -209,17 +210,38 @@ The parent Runtime directly owns launch work, socket/RPC, listener/temp director
 there is no separate lifecycle/protocol forwarding owner. Ownership is independent of publication. Teardown joins
 pending native acquisition/commands and the actual IPC cleanup attempt, not unobserved model or process termination.
 Failed disposal is not retried automatically, and all observed cleanup failures remain visible with their causes.
-Completion releases admission without destroying that owner or the retained interactive session. Startup failure without
-an open recorded resource attempts to release the private endpoint/temp directory. A secondary cleanup failure is
-reported as `Shepard endpoint cleanup failed: ...` without replacing the causal startup error. Unexpected failures of
-already-owned native startup operations remain diagnostic with known references after a terminal outcome, without
-replacing that outcome; expected cancellation remains cancellation. Diagnostic conversion cannot bypass owned cleanup or
-descendant cancellation. Shepard does not automatically close acquired resources or delete native history. Explicit
-close routes by the recorded kind. For TUI it sends `pane close` only for the owned pane, not `tab close`. Closing a
-root pane may remove its tab natively; Shepard neither cleans up empty tabs nor closes other panes added to that tab.
-For core it checks the task's ownership label on the selected core before sending `terminal.kill`. A verified finished
-terminal already counts as closed; missing or mismatched ownership or an unconfirmed kill does not. Recovered close runs
-only the native close operation, without creating a launch, listener or readiness owner.
+Completion releases admission without waiting for native closure. Startup failure without an open recorded resource
+attempts to release the private endpoint and temporary directory. Shepard reports cleanup failures with the task ID
+without replacing the causal startup error. Unexpected failures of already-owned native startup operations remain
+diagnostic with known references after a terminal outcome, without replacing that outcome; expected cancellation remains
+cancellation. Diagnostic conversion cannot bypass owned cleanup or descendant cancellation.
+
+Automatic workflow cleanup asks the bound Pi session to shut down normally. Pi can finish its current turn and receive
+pending bridge replies. The shutdown request, Pi's quit hook, and bridge disconnect are not proof that Pi exited. Each
+child has one 35-second observation budget for the quit indication, command capacity, probes and retry delays. Shepard
+checks promptly after quit when capacity is available, then increases the delay between checks. Up to two automatic
+native commands per parent can run at once across all its workflows, including pane closes. This limit does not use
+assignment slots, delay results or block explicit controls.
+
+- **Core:** `hc connect` checks `terminal.get` for the expected address and `shepard.task` label. A verified `finished`
+  terminal counts as closed. Automatic cleanup never sends `terminal.kill`.
+- **TUI:** `pane process-info` must identify the owned pane and report its shell in its own foreground group as the sole
+  foreground process. With the bound child's quit indication, this is enough to issue `pane close` for that pane, but it
+  cannot rule out a suspended Pi process. Windows reports a synthetic foreground group, so automatic TUI pane closure is
+  unavailable there. The check and close are separate native operations, not a reservation against new operator input. A
+  pane close handed off within the observation budget has the same native timeout as explicit close. Shepard never
+  issues `tab close`.
+
+Unconfirmed shutdown or closure leaves the resource recorded as open and reports an operator UI diagnostic with the
+child task ID and cause, including timeouts. It does not start a model turn or replace the task outcome. If the parent
+retires during closure, Shepard reports a confirmed close with a stale record or the native failure through that same
+best-effort UI path, without writing to the retired session. Shepard releases the private endpoint after confirmed
+shutdown. If pane close fails, Shepard does not disconnect a replacement binding that connected during the close. To
+recover, inspect the child, finish or quit it in Herdr if needed, or use `shepard_close` deliberately. Explicit close
+can close the owned TUI pane without the foreground check or kill an owned live core terminal after verifying its task
+label. Closing a root pane may remove its tab natively; Shepard does not close other panes in the tab. Recovered close
+runs only the native close operation without creating a launch, listener, or readiness owner. Neither path deletes
+native session history or instruction snapshots.
 
 Private instruction snapshots are separate launch/session artifacts, passed through `--append-system-prompt`, not inline
 instructions or a journal. They live beside the native parent session file in its filename-stem directory (normally
@@ -250,8 +272,14 @@ Each is a separate native Pi tool with only these inputs:
 values fail before a timer is created; they are never clamped. Wait returns on a selected terminal task or pending
 question (including a workflow child's question), or timeout. Its result includes the selected workflows' children that
 are referenced on the current branch. Timeout and parent-turn cancellation do not stop assignments. Progress is queued
-natively for the next parent turn; questions and terminal outcomes use native follow-up queuing with
-`triggerTurn: true`. Notifications are best-effort.
+natively for the next parent turn. Blocking questions and direct child outcomes request native follow-up turns. Workflow
+child outcomes go to the workflow and remain inspectable; they do not request separate turns.
+
+Shepard attempts one follow-up for an unread, visible terminal workflow. During a parent run, Shepard waits for Pi to
+settle the run; a successful `shepard_wait` or `shepard_inspect` that returns the terminal workflow detail first
+suppresses that workflow's notice. A task list or an earlier read of a running workflow does not count. Outside a run
+Shepard hands the notice to Pi immediately. A later read can still be followed by that notice: Pi already owns the
+message and Shepard cannot recall it. Notices are best-effort and are not replayed from history.
 
 Task summaries contain `taskId`, `kind`, `parentSessionId`, `status`, and `activity`; child summaries include
 `connection` and workflow-child `parentTaskId`; stopped records include `cause`. Details add `children`, `questions`,
@@ -321,12 +349,22 @@ question waiting is domain state, separate from short registration/reply/cancel 
 connection loss releases that wait; a cancelled registration caller does not cancel the library-owned RPC, and exact
 question cancellation follows a late successful registration without reopening answered or cancelled records. Accepted
 completion asks Pi for `terminate: true`; native mixed-tool-batch semantics still apply. The recorded outcome, not turn
-suppression, defines completion. Human follow-up uses the same retained native TUI. Subsequent progress and questions
-have `postTask: true`; they do not replace the result or reopen a workflow. Explicit close is separate.
+suppression, defines completion. Human follow-up is possible while the native Pi session remains open and connected.
+Subsequent progress and questions have `postTask: true`; they do not replace the result or reopen a workflow. Direct
+child sessions stay open after completion. Guidance to a closed workflow child fails and does not relaunch it.
 
 ## Trusted workflows
 
 A module exports text `description`, Draft-07 `inputSchema` and `outputSchema`, and a default `(ctx, args)` function.
+After Shepard records a valid workflow result, it starts graceful cleanup of the workflow's dispatched children with
+open resources. The result is available without waiting for cleanup. This includes schema-valid reports with a `FAIL`
+verdict: Shepard does not interpret workflow-specific verdicts. Stopped workflows, execution errors, invalid results and
+failed result recording do not start automatic cleanup.
+
+To keep workflow sessions for live follow-up, add `export const retainChildren = true;` to the installed `workflow.mjs`.
+Omission and `false` both select cleanup. A present non-boolean export fails definition loading with a diagnostic. This
+is an author setting, not a caller argument. Review workflows that need follow-up and opt out before upgrading.
+
 [`single`](examples/workflows/single/workflow.mjs) and [`parallel`](examples/workflows/parallel/workflow.mjs) are
 complete examples using the installed reviewer. Install/adapt
 [`examples/agents/reviewer.json`](examples/agents/reviewer.json) as `~/.pi/agent/shepard/agents/reviewer.json` along

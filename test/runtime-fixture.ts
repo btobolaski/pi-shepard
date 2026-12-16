@@ -97,6 +97,7 @@ export async function fixture(
       childExtension(child.pi, input.binding, async () => permission.provider);
       if (!options.delay) await child.emit("session_start");
     },
+    probeShutdown: async () => true,
     close: async (resource) => {
       closed.push(resource.id);
     },
@@ -143,13 +144,13 @@ export async function fixture(
       t.after(() => restored.dispose());
       return restored;
     },
-    workflow: async (body: string) => {
-      const directory = join(home, "workflows/case"),
+    workflow: async (body: string, name = "case") => {
+      const directory = join(home, "workflows", name),
         path = join(directory, "workflow.mjs");
       await mkdir(directory);
       await writeFile(path, contract + body);
       const module = await import(pathToFileURL(path).href);
-      return { id: await runtime.workflow("case", {}), module };
+      return { id: await runtime.workflow(name, {}), module };
     },
   };
 }

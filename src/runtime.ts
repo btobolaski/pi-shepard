@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { Socket } from "node:net";
+import timers from "node:timers/promises"; // Node MockTimers replaces the module property, not a named import.
 import { Catalog, validate, type AgentDefinition, type WorkflowDefinition } from "./catalog.ts";
 import {
   listen,
@@ -10,7 +11,7 @@ import {
   type ChildMethods,
   type ParentMethods,
 } from "./bridge.ts";
-import type { NativeAdapter } from "./herdr.ts";
+import { nativeCommandTimeoutMs, type NativeAdapter } from "./herdr.ts";
 import {
   terminal,
   jsonValue,
@@ -32,11 +33,12 @@ import {
   type WorkflowContext,
 } from "./types.ts";
 
+type ChildBinding = { channel?: Channel<ChildMethods>; ready: boolean; exiting: boolean };
 type ChildResource = {
   identity: Omit<Binding, "endpoint">;
   controller: AbortController;
   listener?: Awaited<ReturnType<typeof listen>>;
-  binding?: { channel: Channel<ChildMethods>; ready: boolean };
+  binding?: ChildBinding;
   candidate?: Channel<ChildMethods>;
   launch?: { agent: AgentDefinition; directory: string };
   prompt?: string;
@@ -46,6 +48,8 @@ type ChildResource = {
   releasing?: Promise<void>;
   disposal?: Promise<void>;
 };
+type CleanupProbeResult = "retry" | "unconfirmed" | "shutdown" | "closed";
+const maxCleanupCommands = 2;
 const closeFailureDiagnostic = (error: unknown) => "Native close unconfirmed: " + errorText(error);
 function closureNotice(resource?: OwnedResource): string {
   return resource?.open === false
@@ -68,6 +72,7 @@ export interface Host {
   notify(
     task: { taskId: string; status: Task["status"]; question?: Question; progress?: Progress },
     triggerTurn: boolean,
+    terminalWorkflow?: boolean,
   ): void;
   diagnostic(error: string): void;
 }
@@ -152,7 +157,10 @@ export class Runtime {
   private readonly tasks: Map<string, Task>;
   private live = new Map<string, ChildResource>();
   private disposal?: Promise<void>;
-  private readonly closing = new Map<string, Promise<void>>();
+  private readonly closing = new Map<string, { result: Promise<boolean>; explicit: boolean }>();
+  private readonly cleanups = new Set<Promise<void>>();
+  private readonly cleanupWaiters = new Set<() => void>();
+  private cleanupCommands = 0;
   private coordinators = new Map<string, AbortController>();
   private listeners = new Set<() => void>();
   private lifetime = new AbortController();
@@ -298,6 +306,7 @@ export class Runtime {
             progress: task.progress.at(-1),
           }),
           trigger,
+          task.kind === "workflow",
         );
       }
     } catch (error) {
@@ -425,7 +434,7 @@ export class Runtime {
     this.save(task, [stateOf(task)], { required });
     const child = this.live.get(task.taskId);
     if (child && !child.dispatched) this.cancelInitialization(child);
-    this.announce(task.taskId, true);
+    if (task.kind === "workflow" || !task.parentTaskId) this.announce(task.taskId, true);
     this.pump();
   }
   private resource(id: string, launch: { agent: AgentDefinition; prompt: string }): void {
@@ -452,16 +461,19 @@ export class Runtime {
   }
   private retireBinding(child: ChildResource): void {
     const binding = child.binding;
-    child.binding = undefined;
-    if (!binding) return;
+    if (!binding?.channel) return;
+    const channel = binding.channel;
+    // Keep the identity (not the channel) so a later disconnect cannot erase a replacement.
+    binding.channel = undefined;
+    binding.ready = false;
     const task: ChildTask = { ...this.child(child.identity.taskId), connection: "disconnected", activity: "unknown" };
     // Retirement still changes transient facts; a retired parent cannot publish or cancel persisted questions.
     if (this.lifetime.signal.aborted) this.tasks.set(task.taskId, task);
     else {
       this.save(task, []);
-      this.cancelQuestions(task.taskId, binding.channel.rpc);
+      this.cancelQuestions(task.taskId, channel.rpc);
     }
-    binding.channel.dispose();
+    channel.dispose();
   }
   private accept(id: string, child: ChildResource, socket: Socket): void {
     if (child.disposal || child.releasing) {
@@ -470,6 +482,12 @@ export class Runtime {
     }
     // Unidentified traffic may replace another candidate, never the validated binding.
     child.candidate?.dispose();
+    const binding: ChildBinding = { ready: false, exiting: false };
+    const recordChildFailure = (error: string) => {
+      const task = this.child(id);
+      if (!terminal(task)) this.finish({ ...task, status: "failed", error, activity: "unknown" });
+      else this.save({ ...task, activity: "unknown" }, []);
+    };
     const methods: ParentMethods = {
       hello: (input) => {
         if (child.candidate !== channel || child.disposal) throw new Error("Shepard launch identity is not bound");
@@ -480,13 +498,13 @@ export class Runtime {
         )
           throw new Error("Shepard launch identity mismatch");
         this.retireBinding(child);
-        child.binding = { channel, ready: false };
+        child.binding = binding;
         child.candidate = undefined;
         this.update(id, (current) => ({ ...current, connection: "connected", activity: "unknown" }), false);
         return { bound: true };
       },
       initializing: () => {
-        child.binding = { channel, ready: false };
+        binding.ready = false;
         this.update(id, (task) => ({ ...task, activity: "unknown" }), false);
         return {};
       },
@@ -494,7 +512,7 @@ export class Runtime {
         const task = this.child(id);
         if (input.model !== child.identity.model || input.cwd !== task.cwd)
           throw new Error("Native execution identity differs from configured launch");
-        child.binding = { channel, ready: true };
+        binding.ready = true;
         this.update(
           id,
           (current) => ({
@@ -510,7 +528,7 @@ export class Runtime {
       },
       startupError: ({ error }) => {
         const cause = new Error(error);
-        child.binding = { channel, ready: false };
+        binding.ready = false;
         const task = this.child(id);
         if (!terminal(task)) this.fail(id, cause);
         else this.save({ ...task, activity: "unknown", diagnostic: "Shepard initialization failed: " + error });
@@ -586,16 +604,14 @@ export class Runtime {
         else if (pendingControl) this.save(observed);
         return {};
       },
+      exiting: () => {
+        binding.exiting = true;
+        // Reply before Pi exits. Native confirmation is a separate parent operation.
+        recordChildFailure("Child session ended: quit");
+        return {};
+      },
       failure: ({ error }) => {
-        const task = this.child(id);
-        if (!terminal(task))
-          this.finish({
-            ...task,
-            status: "failed",
-            error,
-            activity: "unknown",
-          });
-        else this.save({ ...task, activity: "unknown" }, []);
+        recordChildFailure(error);
         return {};
       },
     };
@@ -603,6 +619,7 @@ export class Runtime {
       if (name !== "hello" && (child.binding?.channel !== channel || child.disposal))
         throw new Error("Shepard launch identity is not bound");
     });
+    binding.channel = channel;
     child.candidate = channel;
     void channel.closed.then(() => {
       if (child.candidate === channel) child.candidate = undefined;
@@ -753,13 +770,15 @@ export class Runtime {
     }
   }
   private async release(child: ChildResource): Promise<void> {
-    if (child.binding) this.disconnected(child);
+    if (child.binding?.channel) this.disconnected(child);
     child.candidate?.dispose();
     child.candidate = undefined;
     const listener = child.listener;
     if (!listener) return;
     child.releasing ??= listener.dispose().catch((error) => {
-      this.host.diagnostic("Shepard endpoint cleanup failed: " + errorText(error));
+      this.host.diagnostic(
+        "Shepard endpoint cleanup failed for task " + child.identity.taskId + ": " + errorText(error),
+      );
       throw error;
     });
     await child.releasing;
@@ -778,12 +797,13 @@ export class Runtime {
   /** Native binding access is also an intentional adapter-test seam, not publication authorization. */
   connection(id: string) {
     const child = this.live.get(id);
-    if (!child?.binding || child.disposal)
-      throw new Error("No usable child connection; live state is uncertain: " + id);
-    return child.binding.channel.rpc;
+    const channel = child?.binding?.channel;
+    if (!channel || child.disposal) throw new Error("No usable child connection; live state is uncertain: " + id);
+    return channel.rpc;
   }
   async send(id: string, message: string): Promise<unknown> {
     this.requireVisible(id);
+    if (this.child(id).resource?.open === false) throw new Error("Owned child resource is closed: " + id);
     await this.connection(id).guidance({ message });
     this.requireVisible(id);
     return { taskId: id, submitted: true };
@@ -804,7 +824,7 @@ export class Runtime {
     this.requireVisible(id);
     return { taskId: id, questionId, replied: true };
   }
-  private cancelQuestions(id: string, peer = this.live.get(id)?.binding?.channel.rpc): void {
+  private cancelQuestions(id: string, peer = this.live.get(id)?.binding?.channel?.rpc): void {
     const task = this.child(id);
     const cancelled: Question[] = [];
     const questions = task.questions.map((question) => {
@@ -880,7 +900,7 @@ export class Runtime {
     if (resource?.open && !this.tasks.has(id)) this.tasks.set(id, task);
     // Join acquisition and IPC teardown even when no resource was known at request time.
     const results = await Promise.allSettled([
-      resource?.open ? this.closeNative(id, resource) : undefined,
+      resource?.open ? this.closeNative(id, resource, true) : undefined,
       child ? this.disposeChild(child) : undefined,
     ]);
     const [native, cleanup] = results;
@@ -898,27 +918,165 @@ export class Runtime {
     if (this.lifetime.signal.aborted) throw new Error("Shepard runtime retired during close");
     return detail;
   }
-  private closeNative(id: string, resource: OwnedResource): Promise<void> {
+  private closeNative(id: string, resource: OwnedResource, explicit = false): Promise<boolean> {
     const key = JSON.stringify([id, resource.kind, resource.id]);
     const pending = this.closing.get(key);
-    if (pending) return pending;
-    const operation = (async () => {
+    if (pending) {
+      pending.explicit ||= explicit;
+      return pending.result;
+    }
+    const { promise: result, resolve } = Promise.withResolvers<boolean>();
+    const close = { result, explicit };
+    this.closing.set(key, close);
+    resolve(
+      (async () => {
+        try {
+          await this.native.close(resource, id);
+        } catch (error) {
+          // Explicit callers still get their own error if another operation has already confirmed closure.
+          if (close.explicit && !this.lifetime.signal.aborted && this.matchingResource(id, resource)?.open)
+            this.update(id, (task) => ({ ...task, diagnostic: closeFailureDiagnostic(error) }), true);
+          throw error;
+        }
+        return this.recordClosure(id, resource);
+      })().finally(() => this.closing.delete(key)),
+    );
+    return result;
+  }
+  private matchingResource(id: string, resource: OwnedResource): OwnedResource | undefined {
+    const current = this.child(id).resource;
+    return current?.kind === resource.kind && current.id === resource.id ? current : undefined;
+  }
+  private recordClosure(id: string, resource: OwnedResource): boolean {
+    const current = this.matchingResource(id, resource);
+    if (!current) throw new Error("Owned resource changed before closure could be recorded");
+    if (!current.open) return true;
+    if (this.lifetime.signal.aborted) return false;
+    this.update(
+      id,
+      ({ diagnostic: _diagnostic, ...task }) => ({ ...task, resource: { ...resource, open: false } }),
+      true,
+    );
+    return true;
+  }
+  private async withCleanupSlot(
+    signal: AbortSignal,
+    run: () => Promise<CleanupProbeResult>,
+  ): Promise<CleanupProbeResult> {
+    signal.throwIfAborted();
+    if (this.cleanupCommands < maxCleanupCommands) this.cleanupCommands++;
+    else {
+      const { promise, resolve, reject } = Promise.withResolvers<void>();
+      const abort = () => {
+        if (this.cleanupWaiters.delete(resolve)) reject(signal.reason);
+      };
+      this.cleanupWaiters.add(resolve);
+      signal.addEventListener("abort", abort, { once: true });
       try {
-        await this.native.close(resource, id);
-      } catch (error) {
-        if (!this.lifetime.signal.aborted)
-          this.update(id, (task) => ({ ...task, diagnostic: closeFailureDiagnostic(error) }), true);
-        throw error;
+        await promise;
+      } finally {
+        signal.removeEventListener("abort", abort);
       }
-      if (!this.lifetime.signal.aborted)
-        this.update(
-          id,
-          ({ diagnostic: _diagnostic, ...task }) => ({ ...task, resource: { ...resource, open: false } }),
-          true,
+    }
+    try {
+      return await run();
+    } finally {
+      const next = this.cleanupWaiters.values().next().value;
+      // Transfer the occupied slot to one waiter, or return it to the pool.
+      if (next) {
+        this.cleanupWaiters.delete(next);
+        next();
+      } else this.cleanupCommands--;
+    }
+  }
+  private async cleanupChild(child: ChildResource, resource: OwnedResource): Promise<void> {
+    const id = child.identity.taskId;
+    const { binding } = child;
+    const cancelled = AbortSignal.any([child.controller.signal, this.lifetime.signal]);
+    const deadline = performance.now() + nativeCommandTimeoutMs;
+    const timeLeft = () => deadline - performance.now();
+    const expiry = AbortSignal.timeout(Math.max(0, Math.ceil(timeLeft())));
+    const signal = AbortSignal.any([cancelled, expiry]);
+    const timeout = new Error("Graceful shutdown observation timed out");
+    const remaining = () => {
+      cancelled.throwIfAborted();
+      if (!this.matchingResource(id, resource)?.open) throw new Error("Owned resource changed before graceful closure");
+      if (!binding || child.binding !== binding || (!binding.exiting && !binding.channel))
+        throw new Error("Current child binding unavailable, lost or replaced before graceful closure");
+      const ms = timeLeft();
+      if (ms <= 0 || expiry.aborted) throw timeout;
+      return ms;
+    };
+    const target = `task ${id}, ${resource.kind} ${resource.id}`;
+    const report = (error: unknown) =>
+      this.host.diagnostic(`Shepard graceful cleanup failed for ${target}: ${errorText(error)}`);
+    const reportWaitFailure = (error: unknown) => {
+      if (!cancelled.aborted) report(expiry.aborted ? timeout : error);
+    };
+    let outcome: CleanupProbeResult = "retry";
+    try {
+      remaining();
+      // The workflow may record its result after this binding has already reported quit.
+      if (binding?.channel && !binding.exiting) {
+        await waitFor(binding.channel.rpc.shutdown({}), signal);
+        await this.observe(
+          () => {
+            remaining();
+            return binding.exiting || undefined;
+          },
+          signal,
+          { cancelled: "Graceful shutdown indication not received" },
         );
-    })().finally(() => this.closing.delete(key));
-    this.closing.set(key, operation);
-    return operation;
+      }
+      for (let interval = 100; ; interval = Math.min(interval * 2, 2000)) {
+        outcome = await this.withCleanupSlot(signal, async () => {
+          const ms = Math.floor(remaining());
+          if (ms < 1) throw timeout; // Zero would disable the native command timeout.
+          try {
+            if (!(await this.native.probeShutdown(resource, id, ms))) return "retry";
+          } catch (error) {
+            report(error);
+            return "unconfirmed";
+          }
+          // A TUI probe establishes shutdown, not closure. A core probe has already verified closure.
+          if (resource.kind === "pane") {
+            try {
+              remaining();
+            } catch (error) {
+              reportWaitFailure(error);
+              return "shutdown";
+            }
+          }
+          try {
+            // Keep the confirming probe's slot through pane close so evidence cannot go stale waiting for capacity.
+            const lateObservation = resource.kind === "terminal" && (expiry.aborted || timeLeft() <= 0);
+            const updated =
+              resource.kind === "pane" ? await this.closeNative(id, resource) : this.recordClosure(id, resource);
+            if (lateObservation || !updated)
+              this.host.diagnostic(
+                `Shepard native closure confirmed for ${target}` +
+                  (lateObservation ? " after graceful shutdown observation timed out" : "") +
+                  (!updated ? ", but the record is stale because the parent retired" : ""),
+              );
+          } catch (error) {
+            report(error);
+            return "shutdown";
+          }
+          return "closed";
+        });
+        if (outcome !== "retry") break;
+        await timers.setTimeout(Math.min(interval, remaining()), undefined, { signal });
+      }
+    } catch (error) {
+      reportWaitFailure(error);
+    } finally {
+      // Confirmed closure ends the endpoint's lifetime. Shutdown evidence alone applies only to the old binding.
+      if (
+        outcome === "closed" ||
+        (outcome === "shutdown" && child.binding === binding && this.matchingResource(id, resource))
+      )
+        await this.disposeChild(child).catch(() => {});
+    }
   }
   private async controlOwned(id: string, cause: "interrupt" | "stop"): Promise<void> {
     this.lifetime.signal.throwIfAborted();
@@ -1110,16 +1268,25 @@ export class Runtime {
       validate(definition.output, accepted, "workflow result");
       const task = this.detail(id);
       if (task.kind !== "workflow") throw new Error("Invalid workflow identity");
-      if (!terminal(task))
-        this.finish(
-          {
-            ...task,
-            status: "completed",
-            result: accepted,
-            activity: "idle",
-          },
-          true,
-        );
+      if (terminal(task)) return;
+      this.finish(
+        {
+          ...task,
+          status: "completed",
+          result: accepted,
+          activity: "idle",
+        },
+        true,
+      );
+      if (!definition.retainChildren) {
+        for (const childId of task.children) {
+          const child = this.live.get(childId);
+          const resource = this.child(childId).resource;
+          if (!child?.dispatched || !resource?.open || child.disposal || this.lifetime.signal.aborted) continue;
+          const cleanup = this.cleanupChild(child, resource).finally(() => this.cleanups.delete(cleanup));
+          this.cleanups.add(cleanup);
+        }
+      }
     } catch (error) {
       const task = this.detail(id);
       if (task.kind !== "workflow") throw new Error("Invalid workflow identity");
@@ -1136,7 +1303,8 @@ export class Runtime {
       for (const coordinator of this.coordinators.values()) coordinator.abort();
       const results = await Promise.allSettled([
         ...[...this.live.values()].map((child) => this.disposeChild(child)),
-        ...this.closing.values(),
+        ...[...this.closing.values()].map(({ result }) => result),
+        ...this.cleanups,
       ]);
       throwFailures(results);
     })());

@@ -18,10 +18,11 @@ export function nativeTools(entries: string[]): string {
   const modifiers = /(^|,)\s*[+-]/.test(entries.join(","));
   return [...entries, ...protocolTools.map((name) => (modifiers ? "+" + name : name))].join(",");
 }
+export const nativeCommandTimeoutMs = 35_000;
 type HerdrCommand = (args: string[], options?: { timeout: number }) => Promise<unknown>;
 const herdrCommand: HerdrCommand = async (args, options) => {
   const { stdout } = await promisify(execFile)("herdr", args, {
-    timeout: options?.timeout ?? 35_000,
+    timeout: options?.timeout ?? nativeCommandTimeoutMs,
     maxBuffer: 1024 * 1024,
   });
   // Herdr command errors exit nonzero with stderr; execFile already rejects them.
@@ -69,6 +70,14 @@ async function piExecutable(signal?: AbortSignal): Promise<string> {
   signal?.throwIfAborted();
   throw new Error("Cannot find an executable pi on the parent Pi's PATH for Herdr core launch");
 }
+
+type PaneProcessInfo = {
+  pane_id?: unknown;
+  shell_pid?: unknown;
+  foreground_process_group_id?: unknown;
+  foreground_processes?: unknown;
+};
+const validPid = (pid: unknown): pid is number => typeof pid === "number" && Number.isSafeInteger(pid) && pid > 0;
 
 type CoreTerminal = {
   address?: unknown;
@@ -292,6 +301,8 @@ export interface NativeAdapter {
     },
     owned: (resource: OwnedResource) => void,
   ): Promise<void>;
+  /** Check the owned resource once, using the caller's remaining observation budget. */
+  probeShutdown(resource: OwnedResource, taskId: string, timeout: number): Promise<boolean>;
   close(resource: OwnedResource, taskId: string): Promise<void>;
 }
 type ParentIdentity = { terminal?: string; env?: string; pane?: string; workspace?: string };
@@ -435,7 +446,7 @@ export class Herdr implements NativeAdapter {
       "--",
       ...piArgs,
     ];
-    const deadline = performance.now() + 35_000;
+    const deadline = performance.now() + nativeCommandTimeoutMs;
     let lastBusy: unknown;
     for (;;) {
       signal?.throwIfAborted();
@@ -463,7 +474,11 @@ export class Herdr implements NativeAdapter {
       }
     }
   }
-  private async coreTerminal(method: "run" | "get" | "kill", params: Record<string, unknown>): Promise<CoreTerminal> {
+  private async coreTerminal(
+    method: "run" | "get" | "kill",
+    params: Record<string, unknown>,
+    timeout = nativeCommandTimeoutMs,
+  ): Promise<CoreTerminal> {
     const operation = "Herdr core terminal." + method;
     let stdout: string;
     try {
@@ -471,7 +486,7 @@ export class Herdr implements NativeAdapter {
         "hc",
         ["connect"],
         JSON.stringify({ jsonrpc: "2.0", id: 1, method: "terminal." + method, params }) + "\n",
-        35_000,
+        timeout,
       );
     } catch (error) {
       // Never surface raw stderr, RPC output or subprocess errors that could echo the request environment.
@@ -499,27 +514,67 @@ export class Herdr implements NativeAdapter {
       throw new Error(operation + " returned no terminal result");
     return reply.result;
   }
+  private matchesTerminal(result: CoreTerminal, resource: OwnedResource, taskId: string): boolean {
+    return result.address === resource.id && result.labels?.["shepard.task"] === taskId;
+  }
+  private async ownedTerminalState(resource: OwnedResource, taskId: string, timeout?: number) {
+    if (!localAddress(resource.id)) throw new Error("invalid local terminal address");
+    const current = await this.coreTerminal("get", { terminal: resource.id }, timeout);
+    if (!this.matchesTerminal(current, resource, taskId)) throw new Error("task label or terminal address mismatch");
+    const state = terminalState(current);
+    if (!state) throw new Error("malformed terminal state");
+    return state;
+  }
+  private async paneCommand(args: ["pane", "process-info" | "close", ...string[]], options?: { timeout: number }) {
+    try {
+      return await this.command(args, options);
+    } catch (error) {
+      // execFile's default timeout terminates the helper with SIGTERM but its message only says "Command failed".
+      const native = error as { killed?: unknown; signal?: unknown; code?: unknown } | undefined;
+      if (native?.killed === true && native.signal === "SIGTERM" && native.code === null)
+        throw new Error(`Herdr pane ${args[1]} command timed out`, { cause: error });
+      throw error;
+    }
+  }
+  private async paneAtShell(id: string, timeout: number): Promise<boolean> {
+    // Herdr on Windows synthesizes a foreground group and can select the shell over a non-agent job.
+    if (process.platform === "win32")
+      throw new Error("Herdr does not report a native pane foreground group on Windows");
+    const reply = (await this.paneCommand(["pane", "process-info", "--pane", id], { timeout })) as
+      { error?: unknown; result?: { type?: unknown; process_info?: PaneProcessInfo } } | undefined;
+    const info = reply?.result?.process_info;
+    if (reply?.error !== undefined || reply?.result?.type !== "pane_process_info" || !info)
+      throw new Error("Missing Herdr pane process information");
+    if (info.pane_id !== id) throw new Error("Herdr pane identity mismatch");
+    const { shell_pid: shell, foreground_process_group_id: group, foreground_processes: processes } = info;
+    if (
+      !validPid(shell) ||
+      !validPid(group) ||
+      !Array.isArray(processes) ||
+      !processes.length ||
+      !processes.every((entry) => validPid(entry?.pid))
+    )
+      throw new Error("Incomplete Herdr shell or foreground process evidence");
+    return group === shell && processes.length === 1 && processes[0].pid === shell;
+  }
+  async probeShutdown(resource: OwnedResource, taskId: string, timeout: number): Promise<boolean> {
+    return resource.kind === "terminal"
+      ? (await this.ownedTerminalState(resource, taskId, timeout)) === "finished"
+      : this.paneAtShell(resource.id, timeout);
+  }
   async close(resource: OwnedResource, taskId: string): Promise<void> {
     if (resource.kind === "pane") {
-      await this.command(["pane", "close", resource.id]);
+      await this.paneCommand(["pane", "close", resource.id]);
       return;
     }
-    const target = { terminal: resource.id };
-    const matches = (result: CoreTerminal) =>
-      result.address === resource.id && result.labels?.["shepard.task"] === taskId;
     try {
-      if (!localAddress(resource.id)) throw new Error("invalid local terminal address");
-      const current = await this.coreTerminal("get", target);
-      if (!matches(current)) throw new Error("task label or terminal address mismatch");
-      const state = terminalState(current);
-      if (!state) throw new Error("malformed terminal state");
-      if (state === "finished") return;
+      if ((await this.ownedTerminalState(resource, taskId)) === "finished") return;
     } catch (error) {
       throw new Error("Herdr core terminal ownership unconfirmed for " + resource.id + ": " + errorText(error));
     }
-    const result = await this.coreTerminal("kill", target);
+    const result = await this.coreTerminal("kill", { terminal: resource.id });
     const state = terminalState(result);
-    if (!matches(result) || state !== "finished")
+    if (!this.matchesTerminal(result, resource, taskId) || state !== "finished")
       throw new Error(
         "Herdr core terminal closure unconfirmed for " + resource.id + (state ? "" : ": malformed terminal state"),
       );

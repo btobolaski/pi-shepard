@@ -139,6 +139,56 @@ test("missing agent lookup reports unavailable", async (t) => {
   const { catalog } = await fixture(t);
   await assert.rejects(catalog.agent("missing"), /Unavailable agent missing/);
 });
+for (const [value, expected] of [
+  [undefined, false],
+  ["false", false],
+  ["true", true],
+  ["undefined", null],
+] as const)
+  test(`workflow retention export: ${value ?? "omitted"}`, async (t) => {
+    const { home, catalog } = await fixture(t);
+    const directory = join(home, "workflows/retention");
+    await mkdir(directory);
+    await writeFile(
+      join(directory, "workflow.mjs"),
+      `
+      export const description = "retention", inputSchema = {type:"object", additionalProperties:false}, outputSchema = true;
+      ${value === undefined ? "" : "export const retainChildren = " + value + ";"}
+      export default () => ({});
+    `,
+    );
+    const found = await catalog.workflows();
+    if (expected === null) {
+      assert.equal(found.workflows.size, 0);
+      assert.equal(found.diagnostics.length, 1);
+      assert.match(found.diagnostics[0].error, /retainChildren.*boolean/);
+      await assert.rejects(catalog.workflow("retention"), /Unavailable workflow retention.*retainChildren.*boolean/);
+    } else {
+      assert.deepEqual(found.diagnostics, []);
+      assert.equal(found.workflows.get("retention")?.retainChildren, expected);
+      assert.equal((await catalog.workflow("retention")).retainChildren, expected);
+      assert.deepEqual(found.workflows.get("retention")?.inputSchema, { type: "object", additionalProperties: false });
+    }
+  });
+
+test("workflow rejects an invalid retention export after schema compilation", async (t) => {
+  const { home, catalog } = await fixture(t);
+  await mkdir(join(home, "workflows/retention"));
+  await writeFile(
+    join(home, "workflows/retention/workflow.mjs"),
+    `
+    export let retainChildren = true;
+    export const description = "retention", outputSchema = true;
+    export const inputSchema = { type: "object", get title() {
+      retainChildren = "invalid";
+      return "retention";
+    }};
+    export default () => ({});
+    `,
+  );
+  await assert.rejects(catalog.workflow("retention"), /retainChildren.*boolean/);
+});
+
 test("missing workflow lookup reports unavailable", async (t) => {
   const { catalog } = await fixture(t);
   await assert.rejects(catalog.workflow("missing"), /Unavailable workflow missing/);
