@@ -31,6 +31,7 @@ function inspectionReference(ctx: ExtensionContext): string {
   );
 }
 type Notice = Parameters<Host["notify"]>[0];
+type PendingNotice = Omit<Notice, "question"> & { questionId: string | undefined };
 function isShepardEntry(entry: SessionEntry): entry is Extract<SessionEntry, { type: "custom" }> & {
   customType: typeof HISTORY_TYPE;
 } {
@@ -72,7 +73,7 @@ export default function shepard(pi: ExtensionAPI): void {
   }
   let runtime: Runtime | undefined;
   let inRun = false;
-  const pending = new Map<string, Notice>();
+  const pending = new Map<string, PendingNotice>();
   let initializationFailure: { cause: unknown } | undefined;
   function active(): Runtime {
     if (!runtime)
@@ -83,9 +84,17 @@ export default function shepard(pi: ExtensionAPI): void {
       );
     return runtime;
   }
-  function handoff(ctx: ExtensionContext, task: Notice, triggerTurn: boolean): void {
+  function handoff(ctx: ExtensionContext, notice: Notice | PendingNotice, triggerTurn: boolean): void {
     try {
-      if (!visible(ctx, task.taskId)) return;
+      if (!visible(ctx, notice.taskId)) return;
+      let payloadNotice: Notice = notice;
+      if ("questionId" in notice) {
+        const { taskId, status, questionId, progress } = notice;
+        const question = questionId === undefined ? undefined : runtime?.pendingQuestion(taskId, questionId);
+        // Put the question before progress so truncation keeps the question first.
+        payloadNotice = { taskId, status, question, progress };
+      }
+      const task = structuredClone(payloadNotice);
       const payload = truncateHead(JSON.stringify(task, null, 2), { maxBytes: 4096 });
       const route = {
         taskId: task.taskId,
@@ -132,11 +141,13 @@ export default function shepard(pi: ExtensionAPI): void {
           return true;
         },
         diagnostic: (message) => ctx.ui.notify(message, "error"),
-        notify: (task, triggerTurn, terminalWorkflow) => {
+        notify: (task, triggerTurn, event) => {
           if (runtime !== owner) return;
           // Pi can already be running while an earlier agent_start handler is awaiting.
-          if (terminalWorkflow && (inRun || ctx.signal)) {
-            if (visible(ctx, task.taskId)) pending.set(task.taskId, task);
+          if (event === "outcome" && (inRun || ctx.signal)) {
+            if (!visible(ctx, task.taskId)) return;
+            const { question, ...outcome } = task;
+            pending.set(task.taskId, { ...outcome, questionId: question?.questionId });
           } else handoff(ctx, task, triggerTurn);
         },
       },
@@ -238,12 +249,11 @@ export default function shepard(pi: ExtensionAPI): void {
       async execute(_id, input, signal, _update, ctx) {
         const owner = runtime;
         const value = await execute(input, signal, ctx);
-        // A cancelled detail read must not produce a result or consume a workflow notice.
+        // A cancelled detail read must not produce a result or consume an outcome notice.
         if (returnedTasks) signal?.throwIfAborted();
         const output = result(value, ctx);
         if (returnedTasks && runtime === owner) {
-          for (const task of returnedTasks(value))
-            if (task.kind === "workflow" && terminal(task)) pending.delete(task.taskId);
+          for (const task of returnedTasks(value)) if (terminal(task)) pending.delete(task.taskId);
         }
         return output;
       },

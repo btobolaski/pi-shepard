@@ -72,7 +72,7 @@ export interface Host {
   notify(
     task: { taskId: string; status: Task["status"]; question?: Question; progress?: Progress },
     triggerTurn: boolean,
-    terminalWorkflow?: boolean,
+    event?: "outcome",
   ): void;
   diagnostic(error: string): void;
 }
@@ -294,19 +294,22 @@ export class Runtime {
     const task = change(this.child(id));
     return this.save(task, record ? [stateOf(task)] : []);
   }
-  private announce(id: string, trigger: boolean): void {
+  pendingQuestion(id: string, questionId: string): Question | undefined {
+    return this.owned(id).questions.find((q) => q.questionId === questionId && q.state === "pending");
+  }
+  private announce(id: string, trigger: boolean, event?: "outcome"): void {
     try {
       if (!this.lifetime.signal.aborted) {
         const task = this.owned(id);
         this.host.notify(
-          structuredClone({
+          {
             taskId: id,
             status: task.status,
             question: task.questions.findLast((question) => question.state === "pending"),
             progress: task.progress.at(-1),
-          }),
+          },
           trigger,
-          task.kind === "workflow",
+          event,
         );
       }
     } catch (error) {
@@ -434,7 +437,7 @@ export class Runtime {
     this.save(task, [stateOf(task)], { required });
     const child = this.live.get(task.taskId);
     if (child && !child.dispatched) this.cancelInitialization(child);
-    if (task.kind === "workflow" || !task.parentTaskId) this.announce(task.taskId, true);
+    if (task.kind === "workflow" || !task.parentTaskId) this.announce(task.taskId, true, "outcome");
     this.pump();
   }
   private resource(id: string, launch: { agent: AgentDefinition; prompt: string }): void {

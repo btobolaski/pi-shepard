@@ -15,7 +15,7 @@ import { Herdr } from "../src/herdr.ts";
 import { childExtension } from "../src/child.ts";
 import { connect, type Binding, type ChildMethods } from "../src/bridge.ts";
 import { Catalog } from "../src/catalog.ts";
-import { isReference, parseRecord, type TaskDetail } from "../src/types.ts";
+import { isReference, parseRecord, type Progress, type Question, type TaskDetail } from "../src/types.ts";
 import {
   busyError,
   captureServer,
@@ -412,8 +412,33 @@ test("progress uses next-turn notification without waking an idle parent", async
     deliverAs: "nextTurn",
   });
 });
-const noticeIds = (f: ReturnType<typeof fakePi>) =>
-  f.notifications.map(({ message }) => (message as { details: { taskId: string } }).details.taskId);
+const noticeDetail = ({ message }: { message: unknown }) =>
+  (message as { details: { taskId: string; status: TaskDetail["status"]; progress?: Progress; question?: Question } })
+    .details;
+const noticeIds = (f: ReturnType<typeof fakePi>) => f.notifications.map((notice) => noticeDetail(notice).taskId);
+function assertNoticeIds(f: ReturnType<typeof fakePi>, expected: string[]) {
+  assert.deepEqual(noticeIds(f).sort(), expected.toSorted());
+}
+const noticeRoute = ({ message }: { message: unknown }) =>
+  JSON.parse((message as { content: string }).content.split("\n", 1)[0]) as {
+    taskId: string;
+    status: TaskDetail["status"];
+    questionId?: string;
+  };
+
+const followUp = { triggerTurn: true, deliverAs: "followUp" };
+async function askWithNotice(f: Awaited<ReturnType<typeof running>>, question: string) {
+  const index = f.notifications.length;
+  const answer = f.child.tool("shepard_ask", { question });
+  void answer.catch(() => {});
+  await until(() => f.notifications.length > index);
+  const notice = f.notifications[index];
+  const { taskId, questionId } = noticeRoute(notice);
+  assert.equal(taskId, f.id);
+  assert.ok(questionId);
+  assert.deepEqual(notice.options, followUp);
+  return { answer, notice, taskId, questionId };
+}
 
 function recordedWorkflow(manager: SessionManager, taskId: string, onlyCompleted = false) {
   return manager.getBranch().some((entry) => {
@@ -557,13 +582,14 @@ async function gatedNotice(f: Awaited<ReturnType<typeof running>>, name: string)
 }
 
 for (const read of [true, false])
-  test(`workflow finishes during an earlier agent_start handler (read: ${read})`, async (t) => {
+  test(`workflow and child finish during an earlier agent_start handler (read workflow: ${read})`, async (t) => {
     const earlier = holdCall(t);
     const f = await running(t, ({ pi }) => pi.on("agent_start", earlier.wait));
     const workflow = await gatedNotice(f, "starting");
     const starting = f.emit("agent_start");
     assert.ok(earlier.entered() && f.ctx.signal);
     await workflow.finish({ review: "done" });
+    await f.child.tool("shepard_complete", { response: "done" });
     assert.deepEqual(noticeIds(f), []);
     earlier.release();
     await starting;
@@ -574,24 +600,109 @@ for (const read of [true, false])
       assert.deepEqual(report.result, { review: "done" });
     }
     await f.emit("agent_settled");
-    assert.deepEqual(noticeIds(f), read ? [] : [workflow.taskId]);
+    assertNoticeIds(f, read ? [f.id] : [workflow.taskId, f.id]);
   });
 
-for (const compacting of [false, true])
-  test(`workflow notice is immediate outside a parent run (manual compaction: ${compacting})`, async (t) => {
+for (const state of ["idle", "manual compaction"] as const)
+  test(`workflow and child notices are immediate during ${state}`, async (t) => {
     const f = await running(t);
-    if (compacting) {
+    const workflow = await gatedNotice(f, "immediate");
+    if (state === "manual compaction") {
       t.mock.method(f.ctx, "isIdle", () => false);
       await f.emit("session_before_compact", { reason: "manual" });
     }
-    const workflow = await gatedNotice(f, "immediate");
     await workflow.finish();
     assert.deepEqual(noticeIds(f), [workflow.taskId]);
-    await f.tool("shepard_inspect", { taskId: workflow.taskId });
-    assert.deepEqual(noticeIds(f), [workflow.taskId]);
+    await f.child.tool("shepard_complete", { response: "done" });
+    assertNoticeIds(f, [f.id, workflow.taskId]);
+    for (const { options } of f.notifications) assert.deepEqual(options, followUp);
+    if (state === "manual compaction") await f.emit("session_compact", { reason: "manual" });
+    await f.emit("agent_settled");
+    for (const taskId of [f.id, workflow.taskId]) await f.tool("shepard_inspect", { taskId });
+    assertNoticeIds(f, [f.id, workflow.taskId]);
   });
 
-for (const operation of ["inspect", "multi-wait", "nonterminal-reads"] as const)
+async function startNoticeChild(f: Awaited<ReturnType<typeof running>>) {
+  const { details } = await f.tool("shepard_start", { agent: "test", prompt: "another assignment" });
+  const { taskId } = details as { taskId: string };
+  await waitForStatus(f, taskId, "running");
+  return { taskId, child: f.children.get(taskId)! };
+}
+
+async function waitForStatus(f: Awaited<ReturnType<typeof running>>, taskId: string, status: TaskDetail["status"]) {
+  await until(async () => {
+    const { details } = await f.tool("shepard_list", {});
+    return (details as { tasks: Pick<TaskDetail, "taskId" | "status">[] }).tasks.some(
+      (task) => task.taskId === taskId && task.status === status,
+    );
+  });
+}
+
+test("wait and inspect leave no follow-ups when both child outcomes are read", async (t) => {
+  const f = await running(t);
+  const stopped = await startNoticeChild(f);
+  await f.emit("agent_start");
+  const waiting = f.tool("shepard_wait", { taskIds: [f.id], timeoutMs: 1000 });
+  await f.child.tool("shepard_complete", { response: "done" });
+  const {
+    reason,
+    tasks: [completed],
+  } = (await waiting).details as { reason: string; tasks: TaskDetail[] };
+  assert.equal(reason, "terminal");
+  assert.ok(completed.kind === "child" && completed.status === "completed" && completed.resource?.open);
+
+  await stopped.child.emit("agent_settled", { aborted: true });
+  await waitForStatus(f, stopped.taskId, "stopped");
+  assert.deepEqual(noticeIds(f), []);
+  const { details } = await f.tool("shepard_inspect", { taskId: stopped.taskId });
+  const detail = details as TaskDetail;
+  assert.ok(detail.kind === "child" && detail.status === "stopped" && detail.resource?.open);
+  await f.emit("agent_settled");
+  assert.deepEqual(noticeIds(f), []);
+});
+
+test("nonterminal reads, cancelled reads, summaries and controls leave child outcomes unread", async (t) => {
+  const f = await running(t);
+  await writeFile(join(f.home, ".pi/agent/shepard/settings.json"), JSON.stringify({ maxConcurrentChildren: 2 }));
+  const other = await startNoticeChild(f);
+  await f.emit("agent_start");
+  const queued = (await f.tool("shepard_start", { agent: "test", prompt: "queued" })).details as { taskId: string };
+  const [read, stopped] = await Promise.all([f.tool("shepard_inspect", queued), f.tool("shepard_stop", queued)]);
+  assert.equal((read.details as TaskDetail).status, "queued");
+  assert.equal((stopped.details as TaskDetail).status, "stopped");
+
+  await f.child.tool("shepard_complete", { response: "done" });
+  const runningDetail = await f.tool("shepard_inspect", { taskId: other.taskId });
+  assert.equal((runningDetail.details as TaskDetail).status, "running");
+  const timeout = await f.tool("shepard_wait", { taskIds: [other.taskId], timeoutMs: 1 });
+  assert.equal((timeout.details as { reason: string }).reason, "timeout");
+  await f.emit("agent_end");
+  await other.child.emit("session_compact_failed", { reason: "manual", errorMessage: "failed" });
+  await waitForStatus(f, other.taskId, "failed");
+  const cancelled = new AbortController();
+  const waiting = f.tool("shepard_wait", { taskIds: [f.id], timeoutMs: 1000 }, cancelled.signal);
+  const inspecting = f.tool("shepard_inspect", { taskId: other.taskId }, cancelled.signal);
+  cancelled.abort();
+  await Promise.all([waiting, inspecting].map((read) => assert.rejects(read, { name: "AbortError" })));
+  const control = await f.tool("shepard_stop", { taskId: f.id });
+  assert.equal((control.details as TaskDetail).status, "completed");
+  assert.deepEqual(noticeIds(f), []);
+  await f.emit("agent_settled");
+  assert.deepEqual(
+    f.notifications
+      .map(noticeDetail)
+      .map(({ taskId, status }) => [taskId, status])
+      .sort(),
+    [
+      [f.id, "completed"],
+      [other.taskId, "failed"],
+      [queued.taskId, "stopped"],
+    ].sort(),
+  );
+  for (const { options } of f.notifications) assert.deepEqual(options, followUp);
+});
+
+for (const operation of ["inspect", "nonterminal-reads"] as const)
   test(`only returned terminal workflow details suppress a notice: ${operation}`, async (t) => {
     const f = await running(t);
     await f.emit("agent_start");
@@ -608,43 +719,80 @@ for (const operation of ["inspect", "multi-wait", "nonterminal-reads"] as const)
       assert.equal((timeout.details as { reason: string }).reason, "timeout");
       await f.tool("shepard_inspect", { taskId: a.taskId });
     }
-    const report = { body: "x".repeat(60000) };
-    await a.finish(operation === "multi-wait" ? report : {});
+    await a.finish();
     await b.finish({ fail: NaN });
     await f.tool("shepard_stop", { taskId: c.taskId });
-    if (operation === "inspect") await f.tool("shepard_inspect", { taskId: a.taskId });
-    if (operation === "multi-wait") {
-      // A question takes precedence over terminal status but the returned workflow details still count.
-      const asking = f.child.tool("shepard_ask", { question: "need input" });
-      await until(() => noticeIds(f).includes(f.id));
-      const waited = await f.tool("shepard_wait", { taskIds: [a.taskId, b.taskId, f.id], timeoutMs: 1000 });
-      assert.ok(waited.content[0].type === "text" && waited.content[0].text.includes("[Payload truncated]"));
-      const { reason, tasks } = waited.structuredContent as { reason: string; tasks: TaskDetail[] };
-      assert.ok(tasks[0].kind === "workflow" && tasks[0].status === "completed");
-      assert.deepEqual(tasks[0].result, report);
-      assert.equal(reason, "question");
-      assert.deepEqual(
-        tasks.map((task) => task.status),
-        ["completed", "failed", "running"],
-      );
-      await f.tool("shepard_reply", { taskId: f.id, questionId: tasks[2].questions[0].questionId, message: "ok" });
-      await asking;
-      assert.deepEqual(noticeIds(f), [f.id]);
-      f.notifications.length = 0;
+    if (operation === "inspect") {
+      const { details } = await f.tool("shepard_inspect", { taskId: a.taskId });
+      const report = details as TaskDetail;
+      assert.ok(report.kind === "workflow" && report.status === "completed" && report.taskId === a.taskId);
+    } else {
+      const { details } = await f.tool("shepard_inspect", { taskId: f.id });
+      assert.equal((details as TaskDetail).status, "running");
     }
     await f.tool("shepard_list", {});
-    await f.tool("shepard_inspect", { taskId: f.id });
     assert.deepEqual(noticeIds(f), []);
     await f.emit("agent_settled");
-    assert.deepEqual(
-      noticeIds(f),
-      operation === "inspect"
-        ? [b.taskId, c.taskId]
-        : operation === "multi-wait"
-          ? [c.taskId]
-          : [a.taskId, b.taskId, c.taskId],
-    );
+    assertNoticeIds(f, operation === "inspect" ? [b.taskId, c.taskId] : [a.taskId, b.taskId, c.taskId]);
   });
+
+test("a question-released wait consumes the returned child and workflow outcomes only", async (t) => {
+  const f = await running(t);
+  const failed = await startNoticeChild(f);
+  const stopped = await startNoticeChild(f);
+  await f.emit("agent_start");
+  const workflow = await gatedNotice(f, "report");
+  const failedWorkflow = await gatedNotice(f, "failed-report");
+  const report = { body: "x".repeat(60000) };
+  await workflow.finish(report);
+  await failedWorkflow.finish({ fail: NaN });
+
+  const question = await askWithNotice(f, "need input");
+  const first = await f.tool("shepard_wait", {
+    taskIds: [workflow.taskId, failedWorkflow.taskId, f.id],
+    timeoutMs: 1000,
+  });
+  assert.ok(first.content[0].type === "text" && first.content[0].text.includes("[Payload truncated]"));
+  const snapshot = first.structuredContent as { reason: string; tasks: TaskDetail[] };
+  assert.equal(snapshot.reason, "question");
+  assert.deepEqual(
+    snapshot.tasks.map((task) => task.status),
+    ["completed", "failed", "running"],
+  );
+  const [completedWorkflow] = snapshot.tasks;
+  assert.ok(completedWorkflow.kind === "workflow" && completedWorkflow.status === "completed");
+  assert.deepEqual(completedWorkflow.result, report);
+  assert.equal(snapshot.tasks[2].questions[0].questionId, question.questionId);
+
+  // The same question still takes precedence after the asking child completes.
+  // Do not read the workflow again: only the truncated wait can consume its notice.
+  await f.child.tool("shepard_complete", { response: "done" });
+  await failed.child.emit("session_compact_failed", { reason: "manual", errorMessage: "failed" });
+  await stopped.child.emit("agent_settled", { aborted: true });
+  await waitForStatus(f, failed.taskId, "failed");
+  await waitForStatus(f, stopped.taskId, "stopped");
+  assert.deepEqual(noticeIds(f), [f.id]);
+
+  const taskIds = [f.id, failed.taskId];
+  const { details } = await f.tool("shepard_wait", { taskIds, timeoutMs: 1000 });
+  const { reason, tasks } = details as { reason: string; tasks: TaskDetail[] };
+  assert.equal(reason, "question");
+  assert.deepEqual(
+    tasks.map((task) => task.taskId),
+    taskIds,
+  );
+  assert.deepEqual(
+    tasks.map((task) => task.status),
+    ["completed", "failed"],
+  );
+  const { questionId } = tasks[0].questions[0];
+  assert.equal(question.questionId, questionId);
+  await f.tool("shepard_reply", { taskId: f.id, questionId, message: "ok" });
+  assert.equal(((await question.answer).details as { reply: string }).reply, "ok");
+  await f.emit("agent_settled");
+  assert.deepEqual(noticeIds(f), [f.id, stopped.taskId]);
+  assert.deepEqual(f.notifications[1].options, followUp);
+});
 
 test("a cancelled terminal inspect does not build a result or consume the notice", async (t) => {
   const f = await running(t);
@@ -658,19 +806,25 @@ test("a cancelled terminal inspect does not build a result or consume the notice
   cancelled.abort();
   await assert.rejects(inspecting, { name: "AbortError" });
   assert.equal(historyReference.mock.callCount(), 0);
+  assert.deepEqual(noticeIds(f), []);
   await f.emit("agent_settled");
   assert.deepEqual(noticeIds(f), [workflow.taskId]);
+  assert.deepEqual(f.notifications[0].options, followUp);
 });
 
 for (const boundary of ["branch", "shutdown", "replacement", "replacement after teardown failure"] as const)
-  test(`pending workflow notices are not replayed after ${boundary}`, async (t) => {
+  test(`pending child and workflow notices are not replayed after ${boundary}`, async (t) => {
     const f = await running(t);
-    const before = f.manager.getLeafId()!;
+    const childOnly = f.manager.getLeafId()!;
     await f.emit("agent_start");
     const workflow = await gatedNotice(f, "pending");
+    const other = boundary === "branch" ? await startNoticeChild(f) : undefined;
     await workflow.finish();
+    await f.child.tool("shepard_complete", { response: "done" });
+    await other?.child.tool("shepard_complete", { response: "on the other branch" });
+    assert.deepEqual(noticeIds(f), []);
     const after = f.manager.getLeafId()!;
-    if (boundary === "branch") f.manager.branch(before); // Actual leaf changes before Shepard's post-tree handler.
+    if (other) f.manager.branch(childOnly); // Only the first child's reference remains visible.
     if (boundary === "shutdown") await f.emit("session_shutdown", { reason: "quit" });
     if (boundary === "replacement after teardown failure") {
       const dispose = Runtime.prototype.dispose;
@@ -687,22 +841,21 @@ for (const boundary of ["branch", "shutdown", "replacement", "replacement after 
     if (boundary.startsWith("replacement")) await f.emit("session_start");
     if (boundary === "replacement after teardown failure")
       assert.match(f.diagnostics.join("\n"), /teardown.*old endpoint disposal failed/);
+    const expected = boundary === "branch" ? [f.id] : [];
     await f.emit("agent_settled");
-    assert.deepEqual(noticeIds(f), []);
+    assert.deepEqual(noticeIds(f), expected);
     if (boundary === "branch") {
       f.manager.branch(after);
       await f.emit("session_tree");
     }
     if (boundary === "shutdown") await f.emit("session_start");
     await f.emit("agent_settled");
-    assert.deepEqual(noticeIds(f), []);
-    assert.equal(
-      ((await f.tool("shepard_inspect", { taskId: workflow.taskId })).details as TaskDetail).status,
-      "completed",
-    );
+    assert.deepEqual(noticeIds(f), expected);
+    for (const taskId of [workflow.taskId, f.id, ...(other ? [other.taskId] : [])])
+      assert.equal(((await f.tool("shepard_inspect", { taskId })).details as TaskDetail).status, "completed");
   });
 
-test("oversized progress preserves notification routing outside the payload", async (t) => {
+test("oversized progress preserves routing and the next blocking question text", async (t) => {
   const f = await running(t),
     message = "x".repeat(60000);
   await f.child.tool("shepard_progress", { message });
@@ -716,6 +869,22 @@ test("oversized progress preserves notification routing outside the payload", as
   assert.ok(notice.content.includes(HISTORY_TYPE));
   assert.ok(Buffer.byteLength(notice.content) < 8192);
   assert.equal(notice.details.progress.message, message);
+  // Pi's message details must not alias the runtime's progress record.
+  notice.details.progress.message = "changed by the recipient";
+
+  const question = "Which result should I use?";
+  const asking = await askWithNotice(f, question);
+  const content = (asking.notice.message as { content: string }).content;
+  assert.ok(content.includes(question), "the blocking question text must survive progress truncation");
+  assert.match(content, /Payload truncated/);
+  assert.ok(Buffer.byteLength(content) < 8192);
+  assert.deepEqual(noticeRoute(asking.notice), { taskId: f.id, status: "running", questionId: asking.questionId });
+  const details = noticeDetail(asking.notice);
+  assert.equal(details.question?.questionId, asking.questionId);
+  assert.equal(details.question?.question, question);
+  assert.equal(details.progress?.message, message);
+  await f.tool("shepard_reply", { taskId: asking.taskId, questionId: asking.questionId, message: "reply" });
+  await asking.answer;
 });
 test("oversized questions preserve exact reply routing", async (t) => {
   const f = await running(t),
@@ -784,25 +953,100 @@ test("pending questions use native follow-up delivery", async (t) => {
   });
   await asking;
 });
-test("mixed tool batches keep explicit completion immutable for a busy parent", async (t) => {
+test("inspect consumes only the immutable outcome from a mixed tool batch", async (t) => {
   const f = await running(t);
+  const unread = await startNoticeChild(f);
   await f.emit("agent_start");
   assert.equal(f.ctx.isIdle(), false);
   await Promise.all([
     f.child.tool("shepard_complete", { response: "immutable" }),
     f.child.tool("shepard_progress", { message: "mixed batch" }),
   ]);
-  const notice = f.notifications.find(
-    (n) => (n.message as { details?: { status: string } }).details?.status === "completed",
+  assert.deepEqual(
+    f.notifications.map(({ options }) => options),
+    [{ triggerTurn: false, deliverAs: "nextTurn" }],
   );
-  assert.ok(notice);
-  assert.deepEqual(notice.options, {
-    triggerTurn: true,
-    deliverAs: "followUp",
+  await unread.child.tool("shepard_complete", { response: "unread" });
+  const inspected = (await f.tool("shepard_inspect", { taskId: f.id })).details as TaskDetail;
+  assert.ok(inspected.kind === "child" && inspected.status === "completed" && inspected.response === "immutable");
+  assert.ok(
+    f.manager.getBranch().some((entry) => {
+      if (entry.type !== "custom" || entry.customType !== HISTORY_TYPE) return false;
+      const record = parseRecord(entry.data);
+      return (
+        record.kind === "child" &&
+        record.taskId === f.id &&
+        record.status === "completed" &&
+        record.response === "immutable"
+      );
+    }),
+  );
+  await f.emit("agent_settled");
+  // In addition to the earlier progress, only the child we did not inspect gets an outcome handoff.
+  assert.deepEqual(noticeIds(f), [f.id, unread.taskId]);
+  assert.deepEqual(f.notifications[1].options, followUp);
+});
+
+for (const close of ["reply", "cancel"] as const)
+  test(`an unread outcome does not advertise a question closed by ${close}`, async (t) => {
+    const f = await running(t);
+    await f.emit("agent_start");
+    const { answer, notice, taskId, questionId } = await askWithNotice(f, "need input");
+    assert.equal(noticeRoute(notice).status, "running");
+    await f.child.tool("shepard_complete", { response: "done" });
+    let other: Awaited<ReturnType<typeof askWithNotice>> | undefined;
+    if (close === "reply") {
+      await f.tool("shepard_reply", { taskId, questionId, message: "ok" });
+      assert.equal(((await answer).details as { reply: string }).reply, "ok");
+      other = await askWithNotice(f, "A different follow-up?");
+      assert.notEqual(other.questionId, questionId);
+    } else {
+      await f.tool("shepard_stop", { taskId });
+      await assert.rejects(answer, /cancel/i);
+    }
+    const alreadySent = other ? 2 : 1;
+    assert.equal(f.notifications.length, alreadySent);
+    await f.emit("agent_settled");
+    assert.equal(f.notifications.length, alreadySent + 1);
+    const outcome = f.notifications[alreadySent];
+    assert.deepEqual(outcome.options, followUp);
+    assert.deepEqual(noticeRoute(outcome), { taskId, status: "completed" });
+    assert.equal(noticeDetail(outcome).question, undefined);
+    if (other) {
+      await f.tool("shepard_reply", { taskId, questionId: other.questionId, message: "still answerable" });
+      await other.answer;
+    }
   });
-  const inspected = await f.tool("shepard_inspect", { taskId: f.id });
-  assert.equal((inspected.details as { response: string }).response, "immutable");
-  assert.ok(f.manager.getBranch().some((entry) => entry.type === "custom" && entry.customType === HISTORY_TYPE));
+
+test("post-task progress and questions do not replace an unread child outcome notice", async (t) => {
+  const f = await running(t);
+  await f.emit("agent_start");
+  const progress = "before completion ".repeat(4000);
+  const question = "Which result before completion?";
+  await f.child.tool("shepard_progress", { message: progress });
+  const before = await askWithNotice(f, question);
+  await f.child.tool("shepard_complete", { response: "done" });
+  await f.child.tool("shepard_progress", { message: "after completion" });
+  assert.equal(f.notifications.length, 3);
+  assert.equal(noticeDetail(f.notifications[2]).progress?.postTask, true);
+  assert.deepEqual(f.notifications[2].options, { triggerTurn: false, deliverAs: "nextTurn" });
+  const after = await askWithNotice(f, "follow up?");
+  assert.equal(noticeDetail(after.notice).question?.postTask, true);
+
+  await f.emit("agent_settled");
+  assert.equal(f.notifications.length, 5);
+  const outcome = f.notifications[4];
+  assert.deepEqual(outcome.options, followUp);
+  const route = noticeRoute(outcome);
+  assert.deepEqual(route, { taskId: f.id, status: "completed", questionId: before.questionId });
+  const content = (outcome.message as { content: string }).content;
+  assert.ok(content.includes(question), "the pending question must precede truncated progress");
+  assert.match(content, /Payload truncated/);
+  assert.equal(noticeDetail(outcome).progress?.message, progress);
+  assert.deepEqual(noticeDetail(outcome).question, noticeDetail(before.notice).question);
+  await f.tool("shepard_reply", { taskId: route.taskId, questionId: route.questionId, message: "first" });
+  await f.tool("shepard_reply", { taskId: f.id, questionId: after.questionId, message: "second" });
+  await Promise.all([before.answer, after.answer]);
 });
 
 test("navigation retains late pane acquisition without appending hidden facts", async (t) => {

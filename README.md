@@ -272,14 +272,13 @@ Each is a separate native Pi tool with only these inputs:
 values fail before a timer is created; they are never clamped. Wait returns on a selected terminal task or pending
 question (including a workflow child's question), or timeout. Its result includes the selected workflows' children that
 are referenced on the current branch. Timeout and parent-turn cancellation do not stop assignments. Progress is queued
-natively for the next parent turn. Blocking questions and direct child outcomes request native follow-up turns. Workflow
-child outcomes go to the workflow and remain inspectable; they do not request separate turns.
+for the next parent turn without starting one. Blocking questions request a native follow-up immediately. Workflow step
+outcomes go to the workflow and remain inspectable; they do not request separate turns.
 
-Shepard attempts one follow-up for an unread, visible terminal workflow. During a parent run, Shepard waits for Pi to
-settle the run; a successful `shepard_wait` or `shepard_inspect` that returns the terminal workflow detail first
-suppresses that workflow's notice. A task list or an earlier read of a running workflow does not count. Outside a run
-Shepard hands the notice to Pi immediately. A later read can still be followed by that notice: Pi already owns the
-message and Shepard cannot recall it. Notices are best-effort and are not replayed from history.
+Shepard attempts one follow-up per unread, visible direct child or workflow outcome when Pi settles the parent run. A
+successful `shepard_wait` or `shepard_inspect` suppresses the notice for each terminal detail it returns before handoff.
+Task lists, controls, cancelled reads and nonterminal details do not count. Outside a run Shepard hands the notice to Pi
+immediately. Shepard cannot recall a notice after handoff and does not replay notices from history.
 
 Task summaries contain `taskId`, `kind`, `parentSessionId`, `status`, and `activity`; child summaries include
 `connection` and workflow-child `parentTaskId`; stopped records include `cause`. Details add `children`, `questions`,
