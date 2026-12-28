@@ -16,8 +16,11 @@ description: Use when delegating to pi-shepard agents or workflows from a parent
   each terminal detail it returns before handoff. Task lists, controls, cancelled reads and nonterminal details do not
   count. Shepard does not recall or replay notices. Workflow steps do not send separate outcome notices. Inspect
   uncertain handoffs rather than replaying work.
+- Direct child sessions stay open after completion. Even idle sessions use system resources until closed. After you read
+  the outcome, use `shepard_close` with the child's task ID to close its pane or terminal when no one needs live
+  follow-up.
 - A recorded workflow result starts graceful cleanup by default. Read the result without waiting for closure. A valid
-  `FAIL` report is a result; failed execution or a stopped workflow does not start cleanup. Direct child sessions stay
-  open. An installed workflow can export `retainChildren = true` for live follow-up.
+  `FAIL` report is a result; failed execution or a stopped workflow does not start cleanup. An installed workflow can
+  export `retainChildren = true` for live follow-up.
 - `shepard_interrupt` requests a child abort; `shepard_stop` requests cancellation of a task and its descendants.
-  Neither closes the session. Use `shepard_close` to close an owned child pane or terminal deliberately.
+  Neither closes the session.
