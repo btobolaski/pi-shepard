@@ -1,6 +1,6 @@
 import { basename, dirname, join } from "node:path";
 
-import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, SessionEntry, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { getAgentDir, truncateHead } from "@earendil-works/pi-coding-agent";
 import { Type, type TSchema, type Static } from "typebox";
 import { Catalog, defaultHome } from "./catalog.ts";
@@ -237,13 +237,20 @@ export default function shepard(pi: ExtensionAPI): void {
     description: string,
     parameters: S,
     execute: (input: Static<S>, signal: AbortSignal | undefined, ctx: ExtensionContext) => Promise<T> | T,
-    returnedTasks?: (value: T) => TaskDetail[],
+    {
+      returnedTasks,
+      prepareArguments,
+    }: {
+      returnedTasks?: (value: T) => TaskDetail[];
+      prepareArguments?: ToolDefinition<S>["prepareArguments"];
+    } = {},
   ): void {
     pi.registerTool({
       name,
       label: name,
       description,
       parameters,
+      prepareArguments,
       outputSchema: Type.Unknown(),
       executionMode: "parallel",
       async execute(_id, input, signal, _update, ctx) {
@@ -260,13 +267,23 @@ export default function shepard(pi: ExtensionAPI): void {
     });
   }
   const ref = Type.Object({ taskId: Type.String() }, { additionalProperties: false });
+  const startParameters = Type.Object(
+    { agent: Type.String(), name: Type.String(), prompt: Type.String() },
+    { additionalProperties: false },
+  );
   tool(
     "shepard_start",
-    "Start an installed agent in a native interactive Herdr child. Returns an accepted task ID, not completion.",
-    Type.Object({ agent: Type.String(), prompt: Type.String() }, { additionalProperties: false }),
-    async (input) => ({
-      taskId: await active().start(input.agent, input.prompt),
-    }),
+    "Start an installed agent in a native interactive Herdr child. Give its Pi session a short, non-sensitive name. Returns {taskId, initialName} on acceptance, not completion.",
+    startParameters,
+    (input) => active().start(input.agent, input.prompt, input.name),
+    {
+      prepareArguments(args) {
+        // Pi can coerce non-strings during tool schema validation.
+        if (args !== null && typeof args === "object" && "name" in args && typeof args.name !== "string")
+          throw new Error("name must be a string");
+        return args as Static<typeof startParameters>;
+      },
+    },
   );
   tool(
     "shepard_workflow",
@@ -277,15 +294,18 @@ export default function shepard(pi: ExtensionAPI): void {
       return { taskId: await active().workflow(input.name, input.args) };
     },
   );
-  tool("shepard_list", "List this parent's task summaries.", Type.Object({}, { additionalProperties: false }), () => ({
-    tasks: active().summaries(),
-  }));
+  tool(
+    "shepard_list",
+    "List this parent's visible task summaries, including task IDs and any recorded initial child names.",
+    Type.Object({}, { additionalProperties: false }),
+    () => ({ tasks: active().summaries() }),
+  );
   tool(
     "shepard_inspect",
     "Inspect an owned task, explicit outcome, questions and native session references.",
     ref,
     (input) => active().get(input.taskId),
-    (task) => [task],
+    { returnedTasks: (task) => [task] },
   );
   tool(
     "shepard_wait",
@@ -298,7 +318,7 @@ export default function shepard(pi: ExtensionAPI): void {
       { additionalProperties: false },
     ),
     (input, signal) => active().wait(input.taskIds, input.timeoutMs, signal),
-    ({ tasks }) => tasks,
+    { returnedTasks: ({ tasks }) => tasks },
   );
   tool(
     "shepard_send",

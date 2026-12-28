@@ -108,8 +108,9 @@ export async function fixture(
     for (const child of children.values()) await child.emit("session_shutdown", { reason: "quit" });
     await rm(home, { recursive: true, force: true });
   });
+  const start = (prompt: string) => runtime.start("test", prompt, "Test session").then(({ taskId }) => taskId);
   const running = async (id?: string) => {
-    const taskId = id ?? (await runtime.start("test", "assigned prompt"));
+    const taskId = id ?? (await start("assigned prompt"));
     await until(() => runtime.get(taskId).status === "running");
     return { id: taskId, child: children.get(taskId)! };
   };
@@ -126,6 +127,7 @@ export async function fixture(
     diagnostics,
     releasePermission,
     bindings,
+    start,
     running,
     failRecording: (fail: boolean) => {
       recordingFailure = fail;

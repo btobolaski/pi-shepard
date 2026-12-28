@@ -4,7 +4,8 @@ Operator-configured interactive Pi children in Herdr and trusted installed workf
 
 ## Install
 
-Requires Node 22.19+, Pi with native tool selection/exclusion, either Herdr host below, and the operator's
+Requires Node 22.19+, either Herdr host below, and Pi with native tool selection/exclusion, the `--name` startup flag,
+and the `prepareArguments` tool hook that runs before schema validation. It also requires the operator's
 pi-permission-system fork with documented `interactive-delegation-v1` support in **both** parent and child. The public
 npm package's version is not evidence of that capability. Provide that fork's public `@gotgenes/pi-permission-system`
 consumer module as a peer in Shepard's module resolution, and load its extension through Pi's normal configuration.
@@ -133,10 +134,15 @@ default agents view; these checks do not verify that rendering. In the TUI only,
 no-focus tab in the parent's captured workspace, even when another workspace is visible. Shepard does not track manual
 parent-tab moves. Use the native child view or tab to inspect activity and interact with Pi; pi-permission-system owns
 permission routing and decisions. Both launchers use the parent's cwd and start normal interactive Pi with
-`--session-id`, the configured model/instructions, native `--tools`, and this extension. A nonempty `disabledExtensions`
-list adds `--no-extensions` and passes the retained entries with repeated `-e` flags. The assignment is **not** a
-command-line prompt. It is submitted through the child's `pi.sendUserMessage()` only after its own session, bridge,
-native configuration, and permission integration initialize and the required delegation acknowledgement arrives.
+`--session-id`, `--name`, the configured model/instructions, native `--tools`, and this extension. A nonempty
+`disabledExtensions` list adds `--no-extensions` and passes the retained entries with repeated `-e` flags. The
+assignment is **not** a command-line prompt. It is submitted through the child's `pi.sendUserMessage()` only after its
+own session, bridge, native configuration, and permission integration initialize and the required delegation
+acknowledgement arrives.
+
+`--name` sets the initial Pi session name, which Pi uses in its interactive title. Shepard does not reapply the name on
+reload or rename Herdr resources. The stock herdr-app 0.1.21 sidebar uses the core terminal name or program label for
+nested helpers, not the Pi title. These rows can still say `Pi`.
 
 `running` records that API handoff, not confirmation of native acceptance, queuing, or execution. Likewise,
 `shepard_send` returning `submitted: true` means only guidance was handed to Pi's API. Native preflight can remain
@@ -254,19 +260,26 @@ operator/session-artifact cleanup owns them. Consumed in-memory launch inputs ar
 
 Each is a separate native Pi tool with only these inputs:
 
-| Tool                | Input                           | Result                                         |
-| ------------------- | ------------------------------- | ---------------------------------------------- |
-| `shepard_catalog`   | `{}`                            | `{agents, workflows, diagnostics}`             |
-| `shepard_start`     | `{agent, prompt}`               | `{taskId}` (accepted, not completed)           |
-| `shepard_workflow`  | `{name, args}`                  | `{taskId}` (input validated before invocation) |
-| `shepard_list`      | `{}`                            | `{tasks: TaskSummary[]}`                       |
-| `shepard_inspect`   | `{taskId}`                      | `TaskDetail`                                   |
-| `shepard_wait`      | `{taskIds, timeoutMs}`          | `{reason, tasks: TaskDetail[]}`                |
-| `shepard_send`      | `{taskId, message}`             | `{taskId, submitted: true}`                    |
-| `shepard_reply`     | `{taskId, questionId, message}` | `{taskId, questionId, replied: true}`          |
-| `shepard_interrupt` | `{taskId}`                      | Current `TaskDetail`                           |
-| `shepard_stop`      | `{taskId}`                      | Current `TaskDetail`                           |
-| `shepard_close`     | `{taskId}`                      | Current `TaskDetail` on success                |
+| Tool                | Input                           | Result                                            |
+| ------------------- | ------------------------------- | ------------------------------------------------- |
+| `shepard_catalog`   | `{}`                            | `{agents, workflows, diagnostics}`                |
+| `shepard_start`     | `{agent, name, prompt}`         | `{taskId, initialName}` (accepted, not completed) |
+| `shepard_workflow`  | `{name, args}`                  | `{taskId}` (input validated before invocation)    |
+| `shepard_list`      | `{}`                            | `{tasks: TaskSummary[]}`                          |
+| `shepard_inspect`   | `{taskId}`                      | `TaskDetail`                                      |
+| `shepard_wait`      | `{taskIds, timeoutMs}`          | `{reason, tasks: TaskDetail[]}`                   |
+| `shepard_send`      | `{taskId, message}`             | `{taskId, submitted: true}`                       |
+| `shepard_reply`     | `{taskId, questionId, message}` | `{taskId, questionId, replied: true}`             |
+| `shepard_interrupt` | `{taskId}`                      | Current `TaskDetail`                              |
+| `shepard_stop`      | `{taskId}`                      | Current `TaskDetail`                              |
+| `shepard_close`     | `{taskId}`                      | Current `TaskDetail` on success                   |
+
+For a direct start, use a short, non-sensitive name, for example
+`shepard_start({agent: "reviewer", name: "Check parser tests", prompt: "Review the new tests."})`. Names appear in
+process arguments, titles, Pi session metadata and parent history. A name must be a well-formed Unicode string with no
+line breaks or control characters. Shepard trims surrounding whitespace and rejects blank names or names that start with
+`-` after trimming. A direct start returns the trimmed `initialName` with `taskId` even if the child queues. For ID-only
+tools such as `shepard_inspect`, pass `{taskId}`, not the whole start result.
 
 `taskIds` must be nonempty and `timeoutMs` an integer from **1 through 2,147,483,647 milliseconds**, inclusive. Larger
 values fail before a timer is created; they are never clamped. Wait returns on a selected terminal task or pending
@@ -281,10 +294,10 @@ Task lists, controls, cancelled reads and nonterminal details do not count. Outs
 immediately. Shepard cannot recall a notice after handoff and does not replay notices from history.
 
 Task summaries contain `taskId`, `kind`, `parentSessionId`, `status`, and `activity`; child summaries include
-`connection` and workflow-child `parentTaskId`; stopped records include `cause`. Details add `children`, `questions`,
-and `progress` arrays. Child identity includes `agent`, `model`, `cwd`, `sessionId`, and known `sessionFile`. A known
-child resource is `resource: { kind, id, open }`, with kind `"pane"` or `"terminal"`. Completed children contain
-`response`; completed workflows contain JSON `result`; failures contain `error`.
+`connection`, recorded `initialName`, and workflow-child `parentTaskId`; stopped records include `cause`. Details add
+`children`, `questions`, and `progress` arrays. Child identity includes `agent`, `model`, `cwd`, `sessionId`, and known
+`sessionFile`. A known child resource is `resource: { kind, id, open }`, with kind `"pane"` or `"terminal"`. Completed
+children contain `response`; completed workflows contain JSON `result`; failures contain `error`.
 
 Statuses are `queued`, `starting`, `running`, `completed`, `failed`, `stopped`. Activity is independently `working`,
 `idle`, `waiting_for_parent`, `waiting_for_permission`, or `unknown`. Connection is independently `connected`,
@@ -369,15 +382,22 @@ complete examples using the installed reviewer. Install/adapt
 [`examples/agents/reviewer.json`](examples/agents/reviewer.json) as `~/.pi/agent/shepard/agents/reviewer.json` along
 with the workflows. Install the examples explicitly; Shepard never copies over operator files.
 
-`ctx.signal` reports cooperative cancellation. `ctx.run(key, {agent, prompt})` uses the same configured child path as a
-direct launch, returning a promise for `{taskId, status, cause?, response?, error?}` at the child's terminal outcome.
-Keys must be nonempty and unique within the invocation. Only completed child outcomes carry text `response`. Workflows
-parse/transform that text themselves; child completion does not validate a workflow result. Failure before child task
-creation rejects `ctx.run` without fabricating an outcome. Catching or ignoring that rejected promise does not
-independently fail a valid workflow; an uncaught execution-function rejection still does.
+`ctx.signal` reports cooperative cancellation. `ctx.run(key, {agent, prompt, name?})` uses the same configured child
+path as a direct launch. It reads `name` once during admission using normal JavaScript property lookup, including
+inherited properties. Only a missing or `undefined` name defaults to the selected installed agent key. Keys must be
+nonempty and unique within the invocation; invalid keys throw synchronously. Once Shepard reserves a key, input errors
+(including exceptions from getters or property enumeration) and launch failures before child creation reject the
+returned promise without creating a child or releasing the key. You can attach `.catch()` directly to that promise.
 
-Both input and output contracts validate JSON's own members: inherited values neither satisfy required fields nor
-spuriously violate optional-field constraints.
+The promise resolves to `{taskId, status, cause?, response?, error?}` when the child reaches a terminal outcome;
+`initialName` is in child records, not in the outcome. Only completed child outcomes carry text `response`. Workflows
+parse/transform that text themselves; child completion does not validate a workflow result. Catching or ignoring an
+admission rejection does not independently fail a valid workflow. Await or return required steps (or a promise that
+includes them) so their rejections reach the workflow execution function. Check each required child's outcome as well: a
+failed or stopped child resolves the promise with its status instead of rejecting it.
+
+Workflow invocation arguments and results use JSON contracts that validate only own members: inherited values neither
+satisfy required fields nor spuriously violate optional-field constraints.
 
 Use ordinary promises for sequential or parallel control flow. Workflow completion requires a JSON-compatible,
 schema-valid initial return and valid final captured result after settlement of admission work and every actual child,
@@ -410,11 +430,13 @@ native work; known late resource/session references remain in diagnostics, not a
 
 Actual cold reconstruction uses only validated Shepard records on the active branch, not abandoned alternatives. Live
 facts may exceed an older branch's persisted history; navigation does not synchronize or backfill them. The next model
-turn receives a compact reference reminder, so compaction does not hide delegation. Large tool results use native
-truncation and retain full values in native tool-result details / structuredContent. Task-bearing results also point to
-the complete parent-session custom records; catalog and other non-task values are not stored in those task records.
-Notifications retain exact task/question routing outside payload truncation. Reminders retain a task count and
-inspection reference outside their bounded task list.
+turn receives a compact reminder with each included child's recorded `initialName` and `taskId`. Use `shepard_list` and
+`shepard_inspect` to recover those pairs after compaction or restart. An operator rename in Pi does not change the
+recorded name. Legacy child records have no `initialName`; Shepard does not fill it in. Names may repeat, so always use
+the task ID to inspect or control a child. Large tool results use native truncation and retain full values in native
+tool-result details / structuredContent. Task-bearing results also point to the complete parent-session custom records;
+catalog and other non-task values are not stored in those task records. Notifications retain exact task/question routing
+outside payload truncation. Reminders retain a task count and inspection reference outside their bounded task list.
 
 A parent reload/restart does not relaunch children or resurrect workflow code. Recorded results and locations remain
 inspectable; missing connections report disconnected/unknown, not success or proof of process exit. After startup, a
@@ -454,8 +476,8 @@ do not verify Desktop's sidebar rendering. Snapshot tests check Pi’s inventory
 membership across reload and relaunch. In the live Herdr core smoke, the retained user extension factory ran in the
 child; the excluded user and project-only factories did not.
 
-OpenSpec task 5.2 is one operator-assisted integration smoke pass, not a recurring acceptance campaign. It covers one
-configured interactive child, one human permission request, guidance/question/reply, explicit completion and retained
-TUI. Automated checks are the default for later changes. The recorded two-workspace smoke for
-`subagents-in-parent-workspace` applies only to that change. Implementation review does not constitute whole-change
-release acceptance.
+Task 5.2 of the [archived initial-version change](openspec/changes/archive/2026-11-10-initial-version/tasks.md) was one
+operator-assisted integration smoke pass, not a recurring acceptance campaign. It covered one configured interactive
+child, one human permission request, guidance/question/reply, explicit completion and retained TUI. Automated checks are
+the default for later changes. The recorded two-workspace smoke for `subagents-in-parent-workspace` applies only to that
+change. Implementation review does not constitute whole-change release acceptance.

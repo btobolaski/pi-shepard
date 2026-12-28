@@ -9,7 +9,7 @@ import { DefaultPackageManager, getAgentDir, getPackageDir, SettingsManager } fr
 
 import type { AgentDefinition } from "./catalog.ts";
 import type { Binding } from "./bridge.ts";
-import { errorText, type OwnedResource } from "./types.ts";
+import { errorText, type OwnedResource, type SessionName } from "./types.ts";
 
 /** Deliberate native-configuration test seam, also used by the launcher. */
 export const protocolTools = ["shepard_progress", "shepard_ask", "shepard_complete"];
@@ -292,6 +292,7 @@ export interface NativeAdapter {
     input: {
       binding: Binding;
       agent: AgentDefinition;
+      name: SessionName;
       cwd: string;
       directory: string;
       /** Report nonfatal selector notices to the parent before native launch. */
@@ -342,7 +343,7 @@ export class Herdr implements NativeAdapter {
     return this.host;
   }
   async open(
-    { binding, agent, cwd, directory, signal, diagnostic }: Parameters<NativeAdapter["open"]>[0],
+    { binding, agent, name, cwd, directory, signal, diagnostic }: Parameters<NativeAdapter["open"]>[0],
     owned: (resource: OwnedResource) => void,
   ): Promise<void> {
     const host = this.parentHost();
@@ -371,6 +372,8 @@ export class Herdr implements NativeAdapter {
     const piArgs = [
       "--session-id",
       binding.sessionId,
+      "--name",
+      name,
       "--provider",
       agent.model.slice(0, slash),
       "--model",

@@ -21,6 +21,7 @@ import { Catalog } from "../src/catalog.ts";
 import { Herdr, nativeTools, protocolTools } from "../src/herdr.ts";
 import { listen } from "../src/bridge.ts";
 import { permissionBinding, type DelegationService, type PermissionProvider } from "../src/permissions.ts";
+import { parseSessionName } from "../src/types.ts";
 import {
   busyError,
   deferred,
@@ -36,7 +37,7 @@ import {
   shepardEntry,
 } from "./harness.ts";
 
-const launchInput = { binding, agent, diagnostic: assert.fail };
+const launchInput = { binding, agent, diagnostic: assert.fail, name: parseSessionName("Check parser tests") };
 const managedParent = { env: "1", pane: "parent:p1", workspace: "parent-workspace" };
 const coreChild = { address: "t7", parent: "t1", state: "live", labels: { "shepard.task": binding.taskId } };
 
@@ -70,7 +71,7 @@ test("Herdr targets each parent workspace and owns distinct root panes", async (
     const childBinding = { ...launchBinding, taskId: binding.taskId + index, sessionId: binding.sessionId + index };
     await herdr.open(
       {
-        diagnostic: assert.fail,
+        ...launchInput,
         binding: childBinding,
         agent: {
           ...agent,
@@ -108,6 +109,8 @@ test("Herdr targets each parent workspace and owns distinct root panes", async (
         "--",
         "--session-id",
         childBinding.sessionId,
+        "--name",
+        "Check parser tests",
         "--provider",
         agent.model.slice(0, slash),
         "--model",
@@ -311,8 +314,11 @@ for (const scenario of [
     await checked;
     assert.deepEqual(timeouts, scenario.timeouts);
     assert.ok(timeouts.every((timeout) => Number.isInteger(timeout) && timeout > 0));
-    const starts = commands.filter((args) => args[0] === "agent");
-    for (const args of starts) assert.deepEqual(args, starts[0], "reuse exact launch identity and configuration");
+    const [first, ...retries] = commands.filter((args) => args[0] === "agent");
+    assert.ok(first);
+    const argv = first.slice(first.indexOf("--") + 1);
+    assert.deepEqual(argv.slice(0, 4), ["--session-id", binding.sessionId, "--name", "Check parser tests"]);
+    for (const retry of retries) assert.deepEqual(retry, first, "reuse exact launch identity and configuration");
     assert.equal(commands.length, 1 + timeouts.length, "one tab, no replacement, split or automatic close");
     assert.deepEqual(owned, ["owned-root"]);
     await herdr.close({ kind: "pane", id: owned[0], open: true }, binding.taskId);
@@ -380,7 +386,7 @@ for (const when of ["during discovery", "between notices", "after last notice"])
     const diagnostic = t.mock.fn(() => controller.abort(reason));
     const opening = herdr.open(
       {
-        binding,
+        ...launchInput,
         directory,
         cwd: directory,
         agent: { ...agent, disabledExtensions: when === "between notices" ? ["missing", "also-missing"] : ["missing"] },
@@ -555,7 +561,7 @@ async function inventoryFixture(t: test.TestContext) {
   const launch = async (disabledExtensions?: string[]) => {
     await writeFile(join(user, "agents/test.json"), JSON.stringify({ ...agent, disabledExtensions }));
     await herdr.open(
-      { binding, agent: await catalog.agent("test"), cwd, directory, diagnostic: (s) => diagnostics.push(s) },
+      { ...launchInput, agent: await catalog.agent("test"), cwd, directory, diagnostic: (s) => diagnostics.push(s) },
       () => {},
     );
     return parseArgs(JSON.parse(core.mock.calls.at(-1)!.arguments[2]).params.argv.slice(1));
@@ -742,7 +748,7 @@ function tuiSnapshot(t: test.TestContext, directory: string, Adapter = Herdr) {
       const diagnostics: string[] = [];
       await herdr.open(
         {
-          binding,
+          ...launchInput,
           agent: { ...agent, disabledExtensions },
           cwd: directory,
           directory,
@@ -878,20 +884,18 @@ test("hard-linked Shepard is required once; an independent copy stays optional",
   assert.deepEqual(excluded.diagnostics, [`${agent.name}: disabledExtensions[0]: Shepard protocol entry is required`]);
 });
 
-test("a protocol hard link outside an unsafe installation is not a launch path", async (t) => {
+test("a protocol hard link outside a Unicode installation is not a launch path", async (t) => {
   const directory = await fs.realpath(await tempDir(t)),
-    src = join(directory, "unsafe\u00a0src"),
-    outside = join(directory, "outside.ts"),
-    safe = join(directory, "safe");
+    src = join(directory, "unicode\u00a0src"),
+    required = join(src, "index.ts"),
+    outside = join(directory, "outside.ts");
   await fs.cp(dirname(shepardEntry), src, { recursive: true });
   await symlink(join(dirname(shepardEntry), "../node_modules"), join(directory, "node_modules"));
-  await fs.link(join(src, "index.ts"), outside);
+  await fs.link(required, outside);
   const { Herdr: Adapter } = await import(pathToFileURL(join(src, "herdr.ts")).href);
-  const { launch, tui } = tuiSnapshot(t, directory, Adapter);
-  await assert.rejects(launch([{ path: outside }], [outside]), /would normalize/);
-  assert.equal(tui.mock.callCount(), 0);
-  await symlink(src, safe);
-  const { native, diagnostics } = await launch([{ path: outside }, { path: join(safe, "index.ts") }], [outside]);
+  const { launch } = tuiSnapshot(t, directory, Adapter);
+  const { native, diagnostics } = await launch([{ path: outside }], [outside]);
+  assert.deepEqual(native.extensions, [required]);
   assert.match(diagnostics.join(""), /required/);
   testEnv(t, "SHEPARD_BINDING", JSON.stringify(binding));
   const { extensions, errors } = (
@@ -900,7 +904,7 @@ test("a protocol hard link outside an unsafe installation is not a launch path",
   assert.deepEqual(errors, []);
   assert.deepEqual(
     extensions.map((e) => [e.resolvedPath, e.tools.has("shepard_complete")]),
-    [[join(safe, "index.ts"), true]],
+    [[required, true]],
   );
 });
 
@@ -928,17 +932,17 @@ test("adding a shorthand never broadens an exact package-source match", async (t
   }
 });
 
-for (const [unsafe, kind] of [
+for (const [unicode, kind] of [
   ["alias", "file"],
   ["target", "file"],
   ["target", "directory"],
 ])
-  test(`SDK imports the intended factory with an unsafe ${kind} ${unsafe}`, async (t) => {
+  test(`SDK imports the intended factory with a Unicode space in the ${kind} ${unicode}`, async (t) => {
     const directory = await fs.realpath(await tempDir(t)),
       { launch } = tuiSnapshot(t, directory);
     const odd = join(directory, "two\u00a0words.ts"),
       safe = join(directory, "retained.ts");
-    const [alias, retained] = unsafe === "alias" ? [odd, safe] : [safe, odd];
+    const [alias, retained] = unicode === "alias" ? [odd, safe] : [safe, odd];
     const neighbor = join(directory, "two words.ts");
     const entry = (path: string) => (kind === "directory" ? join(path, "index.ts") : path);
     for (const [path, name] of [
@@ -959,10 +963,36 @@ for (const [unsafe, kind] of [
     assert.equal(extensions.filter((e) => e.resolvedPath === shepardEntry).length, 1);
     assert.deepEqual(
       extensions.filter((e) => e.commands.has("retained")).map((e) => e.resolvedPath),
-      [entry(safe)],
+      [entry(retained)],
     );
     assert.ok(extensions.every((e) => !e.commands.has("neighbor")));
   });
+
+test("snapshot keeps a discovered alias when Pi would trim its canonical path", async (t) => {
+  const f = await inventoryFixture(t);
+  const user = await fs.realpath(f.user);
+  const alias = join(user, "alias.ts");
+  // The CLI trims trailing whitespace; Node can import the extensionless target with its literal NBSP.
+  const target = join(user, "entry\u00a0");
+  const neighbor = target.trimEnd();
+  for (const [path, name] of [
+    [target, "retained"],
+    [neighbor, "neighbor"],
+  ])
+    await writeFile(path, `export default pi => pi.registerCommand("${name}", {handler: async () => {}});`);
+  await symlink(target, alias);
+  await writeFile(f.settings, JSON.stringify({ extensions: [alias] }));
+  const argv = await f.launch(["builtin:mcp"]);
+  const paths = argv.extensions!.filter((path) => !path.startsWith("builtin:"));
+  assert.deepEqual(paths, [await fs.realpath(shepardEntry), alias]);
+  const loader = await resources(f.cwd, { noExtensions: argv.noExtensions, additionalExtensionPaths: paths });
+  const { errors, extensions } = loader.getExtensions();
+  assert.deepEqual(errors, []);
+  assert.deepEqual(
+    extensions.flatMap((extension) => [...extension.commands.keys()]),
+    ["retained"],
+  );
+});
 
 for (const [layout, chosen] of [
   ["ambient Jiti alias", "index.js"],
@@ -1034,12 +1064,10 @@ for (const [layout, chosen] of [
 test("unrepresentable snapshot entries never reach Herdr", async (t) => {
   const directory = await tempDir(t),
     { launch, tui } = tuiSnapshot(t, directory);
-  const trailing = join(directory, "entry.ts "),
-    unicode = join(directory, "two\u202fwords.ts");
-  for (const path of [trailing, unicode]) await writeFile(path, "");
+  const trailing = join(directory, "entry.ts ");
+  await writeFile(trailing, "");
   for (const [path, error] of [
     [trailing, /would normalize/],
-    [unicode, /would normalize/],
     ["relative.ts", /absolute Pi extension entry/],
     [directory, /concrete entry file/],
   ] as const)
@@ -1079,6 +1107,8 @@ for (const [label, caller, host] of [
             pi,
             "--session-id",
             binding.sessionId,
+            "--name",
+            "Check parser tests",
             "--provider",
             "p",
             "--model",

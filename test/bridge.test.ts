@@ -48,7 +48,7 @@ const parentCalls: { [K in Exclude<keyof ParentMethods, "hello">]: Parameters<Pa
 async function setup(t: test.TestContext, parentSessionId = "parent") {
   const f = await fixture(t, { delay: true });
   f.host.sessionId = parentSessionId;
-  const id = await f.runtime.start("test", "assignment");
+  const id = await f.start("assignment");
   await until(() => f.bindings.has(id));
   const binding = f.bindings.get(id)!;
   return {
@@ -73,7 +73,7 @@ test("a child in another cwd uses its launch binding with relative TMPDIR", asyn
     process.chdir(parent);
     testEnv(t, "TMPDIR", "tmp");
     f.host.cwd = childCwd;
-    const id = await f.runtime.start("test", "cross-cwd assignment");
+    const id = await f.start("cross-cwd assignment");
     await until(() => f.bindings.has(id));
     const child = f.children.get(id)!;
     process.chdir(childCwd);

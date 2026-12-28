@@ -11,7 +11,7 @@ import { assertCompleted, fixture } from "./runtime-fixture.ts";
 for (const fault of ["mode", "session", "provider", "model", "missing-model", "auth"])
   test("child rejects native " + fault, async (t) => {
     const f = await fixture(t, { delay: true }),
-      id = await f.runtime.start("test", "never");
+      id = await f.start("never");
     await until(() => f.children.has(id));
     const child = f.children.get(id)!;
     if (fault === "mode") Object.assign(child.ctx, { mode: "rpc" });
@@ -101,7 +101,7 @@ for (const operation of ["hello", "initializing", "ready"] as const)
   });
 test("permission readiness consumes the actual available model", async (t) => {
   const f = await fixture(t, { permissionDelay: true }),
-    id = await f.runtime.start("test", "never");
+    id = await f.start("never");
   await until(() => f.releasePermission.has(id));
   const child = f.children.get(id)!;
   Object.assign(child.ctx, { model: undefined });
@@ -200,7 +200,7 @@ test("three reminders leave an idle unfinished assignment holding its slot", asy
   await child.idle();
   await until(() => f.runtime.get(id).activity === "idle");
   assert.equal(f.runtime.get(id).status, "running");
-  const queued = await f.runtime.start("test", "next");
+  const queued = await f.start("next");
   assert.equal(f.runtime.get(queued).status, "queued");
   await f.runtime.send(id, "manual follow-up");
   await child.emit("agent_start");
@@ -415,7 +415,7 @@ test("observed native exit never supplies a successful result", async (t) => {
 });
 test("permission readiness delays assignment without changing native selection", async (t) => {
   const f = await fixture(t, { delay: true, permissionDelay: true }),
-    id = await f.runtime.start("test", "after readiness");
+    id = await f.start("after readiness");
   await until(() => f.children.has(id));
   const child = f.children.get(id)!,
     selection = child.loadout(),
@@ -435,7 +435,7 @@ test("permission readiness delays assignment without changing native selection",
 });
 test("permission activation failure prevents assignment", async (t) => {
   const f = await fixture(t, { permissionFailure: true }),
-    id = await f.runtime.start("test", "never"),
+    id = await f.start("never"),
     task = await f.settled(id);
   assert.ok(task.status === "failed");
   assert.match(task.error, /documented permission initialization failed/);
@@ -714,7 +714,7 @@ for (const outcome of ["ready", "timeout"] as const)
       timeout = t.mock.method(AbortSignal, "timeout", () => deadline.signal);
     const f = await fixture(t);
     holdStartupReturn(t, f.panes, startup.gate);
-    const id = await f.runtime.start("test", "current binding only");
+    const id = await f.start("current binding only");
     await until(() => "sessionFile" in f.runtime.get(id));
     assert.equal(timeout.mock.callCount(), 0);
     const binding = f.bindings.get(id)!;
@@ -768,7 +768,7 @@ for (const [loss, outcome] of [
       timeout = t.mock.method(AbortSignal, "timeout", () => deadline.signal),
       f = await fixture(t);
     holdStartupReturn(t, f.panes, startup.gate);
-    const id = await f.runtime.start("test", "current permission readiness");
+    const id = await f.start("current permission readiness");
     await until(() => "sessionFile" in f.runtime.get(id));
     const child = f.children.get(id)!,
       binding = f.bindings.get(id)!,

@@ -53,6 +53,7 @@ type ChildState = Reference & {
   model: string;
   cwd: string;
   sessionId: string;
+  readonly initialName?: SessionName;
   sessionFile?: string;
   pendingControl?: "interrupt" | "stop";
   resource?: OwnedResource;
@@ -79,14 +80,25 @@ export type TaskSummary = Pick<Reference, "taskId" | "parentSessionId"> & {
     | {
         kind: "child";
         parentTaskId?: string;
+        initialName?: SessionName;
         connection: ChildTask["connection"];
       }
     | { kind: "workflow" }
   );
 export type RunOutcome = { taskId: string } & ChildOutcome;
+export type SessionName = string & { readonly __sessionName: unique symbol };
+
+export function parseSessionName(value: unknown): SessionName {
+  if (typeof value !== "string" || !value.isWellFormed() || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(value))
+    throw new Error("name must be a well-formed Unicode string without line breaks or control characters");
+  const name = value.trim();
+  if (!name || name.startsWith("-")) throw new Error("name must not be blank or start with '-'");
+  return name as SessionName;
+}
+
 export interface WorkflowContext {
   signal: AbortSignal;
-  run(key: string, input: { agent: string; prompt: string }): Promise<RunOutcome>;
+  run(key: string, input: { agent: string; prompt: string; name?: string | undefined }): Promise<RunOutcome>;
 }
 /** Validate only Shepard's replay payload, never Pi's or another extension's records. */
 const text = Type.String({ minLength: 1 });
@@ -142,6 +154,7 @@ const replayRecord = ajv.compile<ReplayRecord>(
         model: text,
         cwd: text,
         sessionId: text,
+        initialName: Type.Optional(Type.String()),
         parentTaskId: Type.Optional(text),
         sessionFile: Type.Optional(Type.String()),
         resource: Type.Optional(
@@ -184,6 +197,14 @@ const replayRecord = ajv.compile<ReplayRecord>(
 );
 export function parseRecord(value: unknown): ReplayRecord {
   if (!replayRecord(value)) throw new Error("Invalid Shepard replay record: " + ajv.errorsText(replayRecord.errors));
+  if (Object.hasOwn(value, "initialName")) {
+    try {
+      if (value.kind !== "child" || parseSessionName(value.initialName) !== value.initialName)
+        throw new Error("expected a trimmed child session name");
+    } catch (cause) {
+      throw new Error("Invalid Shepard replay record: initialName: " + errorText(cause), { cause });
+    }
+  }
   const foreign = (item: Pick<Progress, "taskId">) => item.taskId !== value.taskId;
   if (
     (value.kind === "progress" && foreign(value.progress)) ||

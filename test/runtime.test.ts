@@ -13,7 +13,7 @@ import { parseArgs } from "@earendil-works/pi-coding-agent";
 import { connect, type ChildMethods, type ParentMethods } from "../src/bridge.ts";
 import { childExtension } from "../src/child.ts";
 import { Herdr, type NativeAdapter } from "../src/herdr.ts";
-import { terminal, errorText, type TaskDetail, type TaskRecord } from "../src/types.ts";
+import { terminal, errorText, parseSessionName, type TaskDetail, type TaskRecord } from "../src/types.ts";
 import {
   agent,
   shepardEntry,
@@ -30,10 +30,36 @@ import {
 } from "./harness.ts";
 import { fixture, assertCompleted } from "./runtime-fixture.ts";
 
+const malformedNames = ["\uD800", "\uDC00"];
+const unicodeName = "Review \u{1F9EA} \uFFFD";
+
+test("session names reject unsafe values before trimming", () => {
+  for (const invalid of [null, 42, "   ", "\nname", "name\t", "a\u001bb", "a\u2028b", "  --offline", ...malformedNames])
+    assert.throws(() => parseSessionName(invalid), /name/, JSON.stringify(invalid));
+  assert.equal(parseSessionName("  Check parser tests  "), "Check parser tests");
+  assert.equal(parseSessionName(unicodeName), unicodeName);
+});
+
+test("direct launch rejects missing, blank and malformed names but preserves valid Unicode", async (t) => {
+  const f = await fixture(t);
+  const open = t.mock.method(f.panes, "open");
+  for (const invalid of [undefined, "   ", ...malformedNames])
+    await assert.rejects(f.runtime.start("test", "assignment", invalid), /name/);
+  assert.equal(f.history.length, 0);
+  assert.equal(open.mock.callCount(), 0);
+
+  const { taskId } = await f.runtime.start("test", "assignment", unicodeName);
+  await f.running(taskId);
+  assert.equal(open.mock.calls[0].arguments[0].name, unicodeName);
+  const accepted = f.history[0];
+  assert.ok(accepted.kind === "child" && accepted.status === "queued");
+  assert.equal(accepted.initialName, unicodeName);
+});
+
 for (const field of ["model", "cwd"])
   test("parent rejects changed ready " + field, async (t) => {
     const f = await fixture(t, { permissionDelay: true }),
-      id = await f.runtime.start("test", "never");
+      id = await f.start("never");
     await until(() => f.releasePermission.has(id));
     const child = f.children.get(id)!;
     Object.assign(child.ctx, field === "model" ? { model: { provider: "wrong", id: "model" } } : { cwd: "/wrong-cwd" });
@@ -210,7 +236,7 @@ for (const caller of [{}, { env: "1", pane: "parent:p1" }])
     });
     syncBuiltinESMExports();
     try {
-      const id = await f.runtime.start("test", "never"),
+      const id = await f.start("never"),
         task = await f.settled(id);
       assert.ok(task.kind === "child" && task.status === "failed");
       assert.match(task.error, /HC_TERMINAL_ID.*HERDR_WORKSPACE_ID/);
@@ -230,7 +256,7 @@ test("startup failure before acquiring a pane releases the endpoint directory", 
     assert.ok((await stat(directory)).isDirectory());
     throw new Error("Herdr refused before pane acquisition");
   });
-  const id = await f.runtime.start("test", "never"),
+  const id = await f.start("never"),
     task = await f.settled(id);
   assert.equal(task.status, "failed");
   assert.ok(!("resource" in task));
@@ -247,7 +273,7 @@ test("startup failure is not replaced by a simultaneous cleanup failure", async 
     throw new Error("causal startup failure");
   });
   failOnceClose(t, "secondary cleanup failure");
-  const id = await f.runtime.start("test", "never"),
+  const id = await f.start("never"),
     task = await f.settled(id);
   assert.ok(task.status === "failed");
   assert.equal(task.error, "causal startup failure");
@@ -262,7 +288,7 @@ test("startup failure is not replaced by a simultaneous cleanup failure", async 
 });
 test("failed initialization retains known execution references", async (t) => {
   const f = await fixture(t, { fail: true }),
-    id = await f.runtime.start("test", "never"),
+    id = await f.start("never"),
     task = await f.settled(id);
   assert.equal(task.status, "failed");
   assert.ok(task.kind === "child" && task.resource?.kind === "pane" && task.sessionId);
@@ -270,7 +296,7 @@ test("failed initialization retains known execution references", async (t) => {
 });
 test("stop before startup never dispatches an assignment", async (t) => {
   const f = await fixture(t, { delay: true }),
-    id = await f.runtime.start("test", "never");
+    id = await f.start("never");
   await until(() => f.children.has(id));
   await f.runtime.control(id, "stop");
   const child = f.children.get(id)!;
@@ -285,20 +311,69 @@ test("stop before startup never dispatches an assignment", async (t) => {
 test("admission counts idle tasks and never launches a cancelled queue entry", async (t) => {
   const f = await fixture(t, { limit: 1 }),
     { id, child } = await f.running();
+  const open = t.mock.method(f.panes, "open");
   await child.idle();
-  const queued = await f.runtime.start("test", "queued");
+  const queued = await f.start("queued");
+  const { taskId: next } = await f.runtime.start("test", "next assignment", "  Check parser tests  ");
   assert.equal(f.runtime.get(queued).status, "queued");
-  assert.equal(f.children.size, 1);
+  assert.equal(f.runtime.get(next).status, "queued");
+  assert.equal(open.mock.callCount(), 0);
   await f.runtime.control(queued, "stop");
   await f.complete(id);
-  await f.running();
+  await f.running(next);
+  assert.deepEqual(
+    open.mock.calls.map(({ arguments: [input] }) => [input.binding.taskId, input.name]),
+    [[next, "Check parser tests"]],
+  );
   assert.equal(f.children.size, 2);
   assert.equal(f.runtime.get(queued).status, "stopped");
+});
+
+test("concurrent direct and workflow children can share a session name but not identity", async (t) => {
+  const f = await fixture(t);
+  const open = t.mock.method(f.panes, "open");
+  const { taskId: direct } = await f.runtime.start("test", "direct assignment", "  Check parser tests  ");
+  const { id: workflow } = await f.workflow(`
+    export default async ctx => ctx.run("one", {
+      agent: "test", prompt: "workflow assignment", name: "  Check parser tests  "
+    });
+  `);
+  await until(() => f.runtime.get(workflow).children.length === 1);
+  const [nested] = f.runtime.get(workflow).children;
+  const [{ child: directPi }, { child: nestedPi }] = await Promise.all([f.running(direct), f.running(nested)]);
+  const names = new Map(open.mock.calls.map(({ arguments: [input] }) => [input.binding.taskId, input.name]));
+  assert.notEqual(direct, nested);
+  assert.equal(names.size, 2);
+  assert.equal(names.get(direct), "Check parser tests");
+  assert.equal(names.get(nested), "Check parser tests");
+  assert.notEqual(f.bindings.get(direct)!.sessionId, f.bindings.get(nested)!.sessionId);
+  await f.runtime.control(direct, "interrupt");
+  assert.equal(directPi.abortRequests(), 1);
+  assert.equal(nestedPi.abortRequests(), 0);
+  await directPi.emit("agent_settled", { aborted: true });
+  const stopped = await f.settled(direct);
+  assert.ok(stopped.status === "stopped" && stopped.cause === "interrupt");
+  await f.complete(nested, "workflow response");
+  const result = await f.settled(workflow);
+  assert.ok(result.kind === "workflow" && result.status === "completed");
+  assert.deepEqual(result.result, { taskId: nested, status: "completed", response: "workflow response" });
+
+  const recovered = f.restore(structuredClone(f.history));
+  const childStates = f.history.filter((entry) => entry.kind === "child");
+  for (const taskId of [direct, nested]) {
+    const states = childStates.filter((entry) => entry.taskId === taskId);
+    assert.equal(states[0].status, "queued");
+    assert.equal(states.at(-1)?.status, taskId === direct ? "stopped" : "completed");
+    for (const state of states) assert.equal(state.initialName, names.get(taskId));
+    const detail = recovered.get(taskId);
+    assert.ok(detail.kind === "child");
+    assert.deepEqual([detail.taskId, detail.initialName], [taskId, names.get(taskId)]);
+  }
 });
 test("close relinquishes a queued child without creating a pane", async (t) => {
   const f = await fixture(t, { limit: 1 }),
     { id } = await f.running();
-  const queued = await f.runtime.start("test", "never");
+  const queued = await f.start("never");
   assert.equal(f.runtime.get(queued).status, "queued");
   const task = await f.runtime.control(queued, "close");
   assert.ok(task.kind === "child" && task.status === "stopped" && task.cause === "close");
@@ -331,7 +406,7 @@ test("native recording failure is not acknowledged as creation or completion", a
   const f = await fixture(t),
     { id, child } = await f.running();
   f.failRecording(true);
-  await assert.rejects(f.runtime.start("test", "not accepted"), /append failed/);
+  await assert.rejects(f.start("not accepted"), /append failed/);
   await assert.rejects(f.workflow("export default () => ({})"), /append failed/);
   assert.deepEqual(
     f.runtime.summaries().map((task) => task.taskId),
@@ -409,7 +484,7 @@ test("disconnected work occupies admission until explicitly relinquished", async
   const task = runtime.get(active.id);
   assert.ok(task.kind === "child" && task.pendingControl === "interrupt" && task.status === "running");
   assert.match(task.diagnostic ?? "", /Pi has not acknowledged/);
-  const queued = await runtime.start("test", "new work");
+  const { taskId: queued } = await runtime.start("test", "new work", "Test session");
   assert.equal(runtime.get(queued).status, "queued");
   assert.equal(f.children.size, 2);
   await runtime.control(active.id, "close");
@@ -419,7 +494,7 @@ test("disconnected work occupies admission until explicitly relinquished", async
 test("public controls reject hidden references before affecting owned work", async (t) => {
   const f = await fixture(t, { limit: 1 }),
     { id, child } = await f.running(),
-    queued = await f.runtime.start("test", "queued");
+    queued = await f.start("queued");
   const asking = child.tool("shepard_ask", { question: "Keep pending" });
   void asking.catch(() => {});
   await until(() => f.runtime.get(id).questions.some((question) => question.state === "pending"));
@@ -488,7 +563,7 @@ test("close relinquishes a task before a racing native exit", async (t) => {
     question = child.tool("shepard_ask", { question: "Still pending?" });
   void question.catch(() => {});
   await f.runtime.wait([id], 1000);
-  const queued = await f.runtime.start("test", "after close");
+  const queued = await f.start("after close");
   assert.equal(f.runtime.get(queued).status, "queued");
   t.mock.method(f.panes, "close", async () => {
     await child.emit("session_shutdown", { reason: "quit" });
@@ -742,7 +817,7 @@ for (const candidate of ["silent", "disconnected"])
   test("unbound " + candidate + " candidates do not reserve the child identity or fail its startup", async (t) => {
     const server = captureServer(t),
       f = await fixture(t, { delay: true });
-    const id = await f.runtime.start("test", "legitimate assignment");
+    const id = await f.start("legitimate assignment");
     await until(() => f.bindings.has(id));
     const accepted = once(server(), "connection");
     const socket = createConnection(f.bindings.get(id)!.endpoint);
@@ -760,9 +835,58 @@ for (const candidate of ["silent", "disconnected"])
     assert.equal(f.runtime.get(id).status, "running");
   });
 
+const directLaunch = { name: "Check parser tests", prompt: "direct launch assignment" };
+const workflowLaunch = { name: unicodeName, prompt: "workflow launch assignment" };
+function observeAssignments(t: test.TestContext, { runtime }: Awaited<ReturnType<typeof fixture>>) {
+  const submitted: [taskId: string, prompt: string][] = [];
+  const connection = runtime.connection.bind(runtime);
+  t.mock.method(runtime, "connection", (taskId: string) => {
+    const rpc = connection(taskId);
+    return new Proxy(rpc, {
+      get(target, method, receiver) {
+        if (method !== "assign") return Reflect.get(target, method, receiver);
+        return (input: Parameters<ChildMethods["assign"]>[0]) => {
+          submitted.push([taskId, input.prompt]);
+          return rpc.assign(input);
+        };
+      },
+    });
+  });
+  return submitted;
+}
+async function startNativeAssignments(f: Awaited<ReturnType<typeof fixture>>) {
+  const { taskId: direct } = await f.runtime.start("test", directLaunch.prompt, `  ${directLaunch.name}  `);
+  const { id: workflow } = await f.workflow(`
+    export const retainChildren = true;
+    export default async ctx => {
+      const child = await ctx.run("one", {
+        agent: "test", prompt: "${workflowLaunch.prompt}", name: "  ${workflowLaunch.name}  "
+      });
+      return { response: child.response };
+    };
+  `);
+  return { direct, workflow };
+}
+function assertNoAssignmentArgs(argv: string[]) {
+  for (const prompt of [directLaunch.prompt, workflowLaunch.prompt]) {
+    assert.ok(
+      argv.every((arg) => !arg.includes(prompt)),
+      "assignment must not appear in native arguments",
+    );
+  }
+}
+function assertLaunchArgs(argv: string[], piOffset: number, name: string, sessionId: string) {
+  assertNoAssignmentArgs(argv);
+  const native = parseArgs(argv.slice(piOffset));
+  assert.equal(native.name, name);
+  assert.equal(native.sessionId, sessionId);
+  assert.deepEqual(native.messages, []);
+  return native;
+}
+
 test("direct and workflow busy starts share admission but have independent panes, budgets and readiness waits", async (t) => {
   testEnv(t, "PI_PACKAGE_DIR");
-  const f = await fixture(t, { limit: 1 }),
+  const f = await fixture(t, { limit: 1, permissionDelay: true }),
     open = f.panes.open,
     inputs = new Map<string, Parameters<NativeAdapter["open"]>[0]>(),
     startup = new Map<string, ReturnType<typeof deferred>>(),
@@ -784,7 +908,7 @@ test("direct and workflow busy starts share admission but have independent panes
   const timeout = t.mock.method(AbortSignal, "timeout", () => new AbortController().signal);
   const herdr = new Herdr(
     async (args, options) => {
-      commands.push(args);
+      commands.push([...args]);
       if (args[0] === "tab") {
         const identity = JSON.parse(args[6].slice("SHEPARD_BINDING=".length));
         return { result: { root_pane: { pane_id: "busy-" + identity.taskId } } };
@@ -818,32 +942,39 @@ test("direct and workflow busy starts share admission but have independent panes
       });
     },
   );
-  const direct = await f.runtime.start("test", "direct busy assignment");
-  const { id: workflow } = await f.workflow(
-    'export const retainChildren=true;export default async ctx=>{const child=await ctx.run("one",{agent:"test",prompt:"workflow busy assignment"});return {response:child.response};};',
-  );
-  await until(() => f.runtime.get(workflow).children.length === 1 && "sessionFile" in f.runtime.get(direct));
+  const submitted = observeAssignments(t, f);
+  const { direct, workflow } = await startNativeAssignments(f);
+  await until(() => f.runtime.get(workflow).children.length === 1 && f.releasePermission.has(direct));
   const nested = f.runtime.get(workflow).children[0];
   assert.equal(f.runtime.get(nested).status, "queued");
+  f.releasePermission.get(direct)!();
+  await until(() => f.runtime["live"].get(direct)?.binding?.ready === true);
   assert.equal(timeout.mock.callCount(), 0, "busy startup and an early handshake do not consume readiness time");
-  assert.deepEqual(f.children.get(direct)!.messages, []);
+  assert.deepEqual(submitted, [], "readiness alone does not submit an assignment");
   assert.equal(commands.filter((args) => args[0] === "tab").length, 1);
   startup.get(direct)!.release();
-  await f.running(direct);
-  assert.deepEqual(f.children.get(direct)!.messages, ["direct busy assignment"]);
+  const { child: directChild } = await f.running(direct);
+  assert.deepEqual(directChild.messages, [directLaunch.prompt]);
   assert.equal(timeout.mock.callCount(), 1);
   await f.complete(direct);
-  await until(() => "sessionFile" in f.runtime.get(nested));
+  await until(() => f.releasePermission.has(nested));
   assert.equal(f.runtime.get(nested).status, "starting");
   assert.equal(timeout.mock.callCount(), 1);
-  assert.deepEqual(f.children.get(nested)!.messages, []);
   startup.get(nested)!.release();
-  await f.running(nested);
-  assert.deepEqual(f.children.get(nested)!.messages, ["workflow busy assignment"]);
-  assert.equal(timeout.mock.callCount(), 2);
-  assert.ok(timeout.mock.calls.every((call) => call.arguments[0] === 30000));
+  await until(() => timeout.mock.callCount() === 2);
+  assert.deepEqual(submitted, [[direct, directLaunch.prompt]], "startup alone does not submit an assignment");
+  f.releasePermission.get(nested)!();
+  const { child: nestedChild } = await f.running(nested);
+  assert.deepEqual(nestedChild.messages, [workflowLaunch.prompt]);
   await f.complete(nested);
+  assert.ok(timeout.mock.calls.every((call) => call.arguments[0] === 30000));
   assert.equal((await f.settled(workflow)).status, "completed");
+  assert.deepEqual(submitted, [
+    [direct, directLaunch.prompt],
+    [nested, workflowLaunch.prompt],
+  ]);
+  assert.deepEqual(directChild.messages, [directLaunch.prompt]);
+  assert.deepEqual(nestedChild.messages, [workflowLaunch.prompt]);
   assert.equal(f.runtime.summaries().length, 3, "exactly two assignments and one workflow");
   assert.equal(f.children.size, 2);
   assert.deepEqual(claims, ["busy-" + direct, "busy-" + nested]);
@@ -853,10 +984,18 @@ test("direct and workflow busy starts share admission but have independent panes
     "test: disabledExtensions[1]: unmatched",
   ];
   assert.deepEqual(f.diagnostics, [...notices, ...notices]);
-  for (const pane of claims) {
-    const starts = commands.filter((args) => args[0] === "agent" && args[6] === pane);
-    assert.deepEqual(starts[0], starts[1]);
-    const native = parseArgs(starts[0].slice(starts[0].indexOf("--") + 1));
+  for (const [taskId, name] of [
+    [direct, directLaunch.name],
+    [nested, workflowLaunch.name],
+  ]) {
+    const pane = "busy-" + taskId;
+    const task = f.runtime.get(taskId);
+    assert.ok(task.kind === "child");
+    const [first, ...retries] = commands.filter((args) => args[0] === "agent" && args[6] === pane);
+    assert.ok(first, "agent starts in its owned pane");
+    assert.equal(first[2], "shp-" + taskId.slice(0, 24));
+    for (const retry of retries) assert.deepEqual(retry, first);
+    const native = assertLaunchArgs(first, first.indexOf("--") + 1, name, task.sessionId);
     assert.deepEqual(native.tools, ["read", "shepard_progress", "shepard_ask", "shepard_complete"]);
     assert.equal(native.noExtensions, true);
     assert.deepEqual(native.extensions, [shepardEntry, "builtin:mcp"]);
@@ -869,8 +1008,10 @@ test("direct and workflow busy starts share admission but have independent panes
       [35000, 25000],
     ],
   );
+  const tabs = commands.filter((args) => args[0] === "tab");
+  assertNoAssignmentArgs(tabs.flat());
   assert.deepEqual(
-    commands.filter((args) => args[0] === "tab").map((args) => args.slice(-2)),
+    tabs.map((args) => args.slice(-2)),
     [
       ["--workspace", "parent-workspace"],
       ["--workspace", "parent-workspace"],
@@ -942,7 +1083,7 @@ test("excluding the permission provider does not dispatch or retry without exact
   await fs.writeFile(`${f.home}/agents/test.json`, JSON.stringify({ ...agent, disabledExtensions: [source] }));
   const deadline = new AbortController();
   const timeout = t.mock.method(AbortSignal, "timeout", () => deadline.signal);
-  const id = await f.runtime.start("test", "never dispatch");
+  const id = await f.start("never dispatch");
   await until(() => f.children.has(id));
   const { argv, env } = JSON.parse(f.core.mock.calls[0].arguments[2]).params;
   const native = parseArgs(argv.slice(1));
@@ -964,7 +1105,7 @@ test("excluding the permission provider does not dispatch or retry without exact
 });
 
 async function dispatchedCoreChild(f: Awaited<ReturnType<typeof coreRuntime>>) {
-  const id = await f.runtime.start("test", "core assignment");
+  const id = await f.start("core assignment");
   await until(() => f.runs.has(id));
   f.runs.get(id)!.release();
   return f.running(id);
@@ -985,10 +1126,9 @@ function coreHistory(taskId: string, address = "t7") {
 
 test("core direct and queued workflow children dispatch once after native startup and current readiness", async (t) => {
   const f = await coreRuntime(t, { limit: 1, permissionDelay: true });
-  const direct = await f.runtime.start("test", "direct core assignment");
-  const { id: workflow } = await f.workflow(
-    'export const retainChildren=true; export default async ctx=>{const child=await ctx.run("one",{agent:"test",prompt:"workflow core assignment"});return {response:child.response};};',
-  );
+  const submitted = observeAssignments(t, f);
+  const timeout = t.mock.method(AbortSignal, "timeout");
+  const { direct, workflow } = await startNativeAssignments(f);
   await until(
     () => f.runtime.get(workflow).children.length === 1 && f.runs.has(direct) && f.releasePermission.has(direct),
   );
@@ -997,35 +1137,56 @@ test("core direct and queued workflow children dispatch once after native startu
   assert.equal(f.runs.size, 1);
   f.releasePermission.get(direct)!();
   await until(() => f.runtime["live"].get(direct)?.binding?.ready === true);
-  assert.deepEqual(f.children.get(direct)!.messages, []);
+  assert.deepEqual(submitted, [], "readiness alone does not submit an assignment");
   f.runs.get(direct)!.release();
-  const child = (await f.running(direct)).child;
-  assert.deepEqual(child.messages, ["direct core assignment"]);
-  await child.idle();
+  const { child: directChild } = await f.running(direct);
+  assert.deepEqual(directChild.messages, [directLaunch.prompt]);
+  await directChild.idle();
   assert.equal(f.runtime.get(direct).status, "running");
   await f.complete(direct);
   await until(() => f.runs.has(nested) && f.releasePermission.has(nested));
   f.runs.get(nested)!.release();
-  await until(() => "resource" in f.runtime.get(nested));
-  assert.deepEqual(f.children.get(nested)!.messages, []);
+  await until(() => timeout.mock.callCount() === 2);
+  assert.deepEqual(submitted, [[direct, directLaunch.prompt]], "startup alone does not submit an assignment");
   f.releasePermission.get(nested)!();
-  await f.running(nested);
+  const { child: nestedChild } = await f.running(nested);
+  assert.deepEqual(nestedChild.messages, [workflowLaunch.prompt]);
   await f.complete(nested, "workflow response");
   const result = await f.settled(workflow);
   assert.ok(result.kind === "workflow" && result.status === "completed");
   assert.deepEqual(result.result, { response: "workflow response" });
   await assert.rejects(f.runtime.control(workflow, "close"), /Workflow supports stop, not close/);
-  assert.deepEqual(child.messages, ["direct core assignment"]);
-  assert.deepEqual(f.children.get(nested)!.messages, ["workflow core assignment"]);
-  for (const [id, address] of [
-    [direct, "t7"],
-    [nested, "t8"],
-  ]) {
+  assert.deepEqual(submitted, [
+    [direct, directLaunch.prompt],
+    [nested, workflowLaunch.prompt],
+  ]);
+  assert.deepEqual(directChild.messages, [directLaunch.prompt]);
+  assert.deepEqual(nestedChild.messages, [workflowLaunch.prompt]);
+  assert.equal(f.core.mock.callCount(), 2);
+  for (const [index, [id, name]] of [
+    [direct, directLaunch.name],
+    [nested, workflowLaunch.name],
+  ].entries()) {
     const task = f.runtime.get(id);
     assert.ok(task.kind === "child");
-    assert.deepEqual(task.resource, { kind: "terminal", id: address, open: true });
+    assert.deepEqual(task.resource, { kind: "terminal", id: "t" + (7 + index), open: true });
+    const { argv, env, labels, parent } = JSON.parse(f.core.mock.calls[index].arguments[2]).params;
+    assertLaunchArgs(argv, 1, name, task.sessionId);
+    assert.equal(parent, "t1");
+    assert.deepEqual(labels, { "shepard.task": id });
+    const identity = {
+      endpoint: f.bindings.get(id)!.endpoint,
+      taskId: id,
+      parentSessionId: f.host.sessionId,
+      sessionId: task.sessionId,
+      agentName: "test",
+      model: "p/m",
+    };
+    assert.deepEqual(JSON.parse(env.SHEPARD_BINDING), identity);
+    assert.deepEqual(f.permissions.get(id)!.identities, [
+      { ...identity, childSessionId: task.sessionId, childCwd: f.host.cwd },
+    ]);
   }
-  assert.equal(f.core.mock.callCount(), 2);
   assert.deepEqual(f.closed, []);
 });
 
@@ -1842,7 +2003,7 @@ test("core history replays the tagged resource without rewriting records or proj
 
 test("core launch waits again when a ready bridge is replaced after observation resolves", async (t) => {
   const f = await coreRuntime(t);
-  const id = await f.runtime.start("test", "only the replacement can receive this");
+  const id = await f.start("only the replacement can receive this");
   await until(() => f.runtime["live"].get(id)?.binding?.ready === true);
   const original = f.children.get(id)!;
   const binding = f.bindings.get(id)!;
@@ -1905,7 +2066,7 @@ for (const mode of [
 ] as const)
   test("core native startup preserves verified ownership and never dispatches on " + mode, async (t) => {
     const f = await coreRuntime(t, { permissionFailure: mode === "permission failure" });
-    const id = await f.runtime.start("test", "never");
+    const id = await f.start("never");
     await until(() => f.runs.has(id) && f.children.has(id));
     const run = f.runs.get(id)!;
     let stopping: Promise<unknown> | undefined;
@@ -2022,7 +2183,7 @@ test("core acquisition uses the publication result without rechecking branch vis
 
 test("core reports pending spawn after accepted completion without dispatching", async (t) => {
   const f = await coreRuntime(t);
-  const id = await f.runtime.start("test", "never assigned");
+  const id = await f.start("never assigned");
   await until(() => f.runtime["live"].get(id)?.binding?.ready === true);
   const child = f.children.get(id)!;
   await child.tool("shepard_complete", { response: "accepted" });
@@ -2197,7 +2358,7 @@ test("busy budget exhaustion fails with retained pane/session references and no 
     { env: "1", pane: "parent:p1", workspace: "parent-workspace" },
   );
   t.mock.method(f.panes, "open", herdr.open.bind(herdr));
-  const id = await f.runtime.start("test", "never submitted");
+  const id = await f.start("never submitted");
   const task = await f.settled(id);
   assert.ok(task.kind === "child" && task.status === "failed");
   assert.match(task.error, /exhausted.*35-second budget.*last native busy cause/);
@@ -2221,7 +2382,7 @@ for (const outcome of ["completed", "stopped"] as const)
       await startup.gate;
       throw outcome === "completed" ? Object.create(null) : new Error("owned startup failure");
     });
-    const id = await f.runtime.start("test", "never assigned");
+    const id = await f.start("never assigned");
     await until(() => "sessionFile" in f.runtime.get(id));
     const child = f.children.get(id)!;
     if (outcome === "completed") await child.tool("shepard_complete", { response: "accepted" });
@@ -2295,7 +2456,7 @@ for (const action of ["stop", "close", "dispose"] as const)
   test("late acquisition remains owned during " + action, async (t) => {
     const gate = await blockedAcquisition(t),
       { f } = gate;
-    const id = await f.runtime.start("test", "must not dispatch");
+    const id = await f.start("must not dispatch");
     await until(gate.entered);
     const before = f.history.length;
     let settled = false,
@@ -2354,7 +2515,7 @@ for (const failure of ["branch inspection", "append"] as const)
   test("pane ownership survives failed " + failure + " and remains explicitly closable", async (t) => {
     const gate = await blockedAcquisition(t),
       { f } = gate;
-    const id = await f.runtime.start("test", "never");
+    const id = await f.start("never");
     await until(gate.entered);
     if (failure === "branch inspection") {
       const visible = f.host.visible;
@@ -2406,9 +2567,9 @@ test("resource-less close reports failed IPC cleanup without undoing relinquishm
     await startup.gate;
     args[0].signal!.throwIfAborted();
   });
-  const id = await f.runtime.start("test", "never dispatch");
+  const id = await f.start("never dispatch");
   await until(() => launching.mock.callCount() === 1);
-  const queued = await f.runtime.start("test", "after relinquishment");
+  const queued = await f.start("after relinquishment");
   assert.equal(f.runtime.get(queued).status, "queued");
   const listener = f.runtime["live"].get(id)!.listener!;
   const disposeListener = listener.dispose;
@@ -2451,7 +2612,7 @@ test("recovered pane-less starting assignments can be relinquished and release a
       sessionId: "known-native-session",
     },
   ]);
-  const queued = await recovered.start("test", "after relinquishment");
+  const { taskId: queued } = await recovered.start("test", "after relinquishment", "Test session");
   assert.equal(recovered.get(queued).status, "queued");
   const task = await recovered.control("pane-less", "close");
   assert.ok(task.status === "stopped" && task.cause === "close");
@@ -2469,7 +2630,7 @@ for (const outcome of ["timeout", "cancel"] as const)
       assert.equal(ms, 30_000);
       return deadline.signal;
     });
-    const id = await f.runtime.start("test", "never");
+    const id = await f.start("never");
     await until(gate.entered);
     assert.equal(f.runtime.get(id).status, "starting");
     assert.equal(timeout.mock.callCount(), 0);
@@ -2497,7 +2658,7 @@ test("readiness received before native commands finish is accepted without early
   const { gate, release } = deferred(t);
   const f = await fixture(t);
   holdStartupReturn(t, f.panes, gate);
-  const id = await f.runtime.start("test", "after command");
+  const id = await f.start("after command");
   await until(() => "sessionFile" in f.runtime.get(id));
   assert.equal(f.runtime.get(id).status, "starting");
   assert.deepEqual(f.children.get(id)!.messages, []);
@@ -2512,7 +2673,7 @@ for (const loss of ["socket", "listener"] as const)
       server = captureServer(t),
       f = await fixture(t);
     holdStartupReturn(t, f.panes, startup.gate);
-    const id = await f.runtime.start("test", "never dispatched");
+    const id = await f.start("never dispatched");
     await until(() => "sessionFile" in f.runtime.get(id));
     const child = f.children.get(id)!;
     if (loss === "socket") await child.emit("session_shutdown", { reason: "reload" });
@@ -2633,7 +2794,7 @@ for (const cause of ["stop", "interrupt"] as const)
 test("late question registration, reply confirmation, and cancellation cannot reopen exact question outcomes", async (t) => {
   const { gate, release } = deferred(t);
   const f = await fixture(t, { delay: true }),
-    id = await f.runtime.start("test", "manual child boundary");
+    id = await f.start("manual child boundary");
   await until(() => f.bindings.has(id));
   let replying = false,
     aborts = 0;
@@ -2711,7 +2872,7 @@ for (const outcome of ["completed", "failed", "stopped"] as const)
       const { gate, release } = deferred(t);
       const f = await fixture(t);
       holdStartupReturn(t, f.panes, gate);
-      const id = await f.runtime.start("test", "must not arrive after outcome");
+      const id = await f.start("must not arrive after outcome");
       await until(() => "sessionFile" in f.runtime.get(id));
       const child = f.children.get(id)!;
       if (outcome === "completed")
@@ -2744,7 +2905,7 @@ for (const cause of ["stop", "interrupt", "close"] as const)
     const { gate, release } = deferred(t);
     const f = await fixture(t);
     holdStartupReturn(t, f.panes, gate);
-    const id = await f.runtime.start("test", "not yet dispatched");
+    const id = await f.start("not yet dispatched");
     await until(() => "sessionFile" in f.runtime.get(id));
     const child = f.children.get(id)!;
     const asking = child.tool("shepard_ask", { question: "early question" });

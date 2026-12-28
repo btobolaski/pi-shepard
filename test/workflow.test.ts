@@ -82,7 +82,7 @@ test("single example derives membership from configured children", async (t) => 
 });
 test("direct and parallel workflow children share admission and configuration", async (t) => {
   const f = await examples(t),
-    direct = await f.runtime.start("reviewer", "direct");
+    { taskId: direct } = await f.runtime.start("reviewer", "direct", "Test session");
   await f.running(direct);
   const id = await f.runtime.workflow("parallel", { prompts: ["a", "b"] });
   await until(() => f.runtime.get(id).children.length === 2);
@@ -254,13 +254,14 @@ test("workflow child visibility preserves wait rules, admission and hidden-desce
 });
 test("workflow step outcomes release admission without notifying; child communication keeps its route", async (t) => {
   const f = await fixture(t, { limit: 1 });
+  const open = t.mock.method(f.panes, "open");
   const { id } = await f.workflow(`export default async ctx => Object.fromEntries(
-    (await Promise.all(['a', 'b', 'c'].map(prompt => ctx.run(prompt, {agent:'test', prompt}))))
+    (await Promise.all(['a', 'b', 'c'].map(prompt => ctx.run(prompt, {agent:'test', prompt, name:'Review tests'}))))
       .map(outcome => [outcome.taskId, outcome])
   );`);
   await until(() => f.runtime.get(id).children.length === 3);
   const [done, failed, stopped] = f.runtime.get(id).children;
-  const direct = await f.runtime.start("test", "direct");
+  const direct = await f.start("direct");
   const { child } = await f.running(done);
   await child.tool("shepard_progress", { message: "working" });
   const waiting = f.runtime.wait([id], 1000);
@@ -279,6 +280,11 @@ test("workflow step outcomes release admission without notifying; child communic
   await (await f.running(stopped)).child.emit("agent_settled", { aborted: true });
   const workflow = await f.settled(id);
   assert.ok(workflow.kind === "workflow" && workflow.status === "completed");
+  const names = open.mock.calls.map(({ arguments: [input] }) => [input.binding.taskId, input.name]);
+  assert.deepEqual(
+    names.filter(([taskId]) => taskId !== direct),
+    [done, failed, stopped].map((taskId) => [taskId, "Review tests"]),
+  );
   assert.deepEqual(workflow.result, {
     [done]: { taskId: done, status: "completed", response: "done" },
     [failed]: { taskId: failed, status: "failed", error: "failed" },
@@ -325,10 +331,17 @@ test("duplicate workflow step keys fail the invocation", async (t) => {
 for (const handling of ["caught", "ignored", "uncaught"] as const)
   test("workflow launch rejection before child creation: " + handling, async (t) => {
     const f = await fixture(t),
-      { id, module } = await f.workflow(`export let attempt;
+      { id, module } = await f.workflow(`import assert from "node:assert/strict";
+        export let attempt;
         export default async ctx=>{
           attempt=ctx.run("missing",{agent:"missing",prompt:"no child"});
-          ${handling === "caught" ? "try { await attempt; } catch {}" : handling === "uncaught" ? "await attempt;" : ""}
+          ${
+            handling === "caught"
+              ? 'await attempt.catch(() => assert.throws(() => ctx.run("missing", {agent:"test",prompt:"retry"})));'
+              : handling === "uncaught"
+                ? "await attempt;"
+                : ""
+          }
           return {ok:true};
         };`),
       task = await f.settled(id);
@@ -352,7 +365,7 @@ test("ignored launch rejection still drains pending admissions and children admi
     return start(...args);
   });
   const { id } = await f.workflow(`export default ctx=>{
-    void ctx.run("missing",{agent:"missing",prompt:"missing"});
+    void ctx.run("throw",new Proxy({agent:"test",prompt:"ignored"},{ownKeys(){throw new Error("enumeration failed");}}));
     ctx.run("first",{agent:"test",prompt:"first"}).then(()=>ctx.run("later",{agent:"test",prompt:"later"}));
     return {};
   };`);
@@ -467,7 +480,7 @@ test("cleanup includes an early quit by a hidden child and late admissions witho
 
 test("cleanup ignores direct, other-workflow, undispatched and already closed resources", async (t) => {
   const f = await fixture(t);
-  const direct = await f.runtime.start("test", "direct");
+  const direct = await f.start("direct");
   await f.complete(direct);
   const { id: other } = await f.workflow(
     `
@@ -713,20 +726,126 @@ test("output validation happens after launched steps can mutate the result", asy
   assert.equal((await f.settled(id)).status, "failed");
   assertCompleted(f.runtime, child, "immutable child outcome");
 });
-for (const [name, call] of Object.entries({
-  empty: 'ctx.run("",{agent:"test",prompt:"x"})',
-  override: 'ctx.run("a",{agent:"test",prompt:"x",model:"wrong"})',
-  missing: 'ctx.run("a",{agent:"test"})',
-  null: 'ctx.run("a",null)',
-}))
-  test("ctx.run rejects " + name + " input", async (t) => {
-    const f = await fixture(t),
-      { id } = await f.workflow("export default ctx=>" + call + ";"),
-      task = await f.settled(id);
-    assert.ok(task.status === "failed");
-    assert.match(task.error, /keys must be nonempty and unique|accepts only agent and prompt/);
+test("omitted and undefined workflow session names default to the installed agent key", async (t) => {
+  const f = await fixture(t);
+  const open = t.mock.method(f.panes, "open");
+  const { id, module } = await f.workflow(`
+    export let agentReads = 0;
+    export default async ctx => {
+      await Promise.all([
+        ctx.run("omitted", { agent: "test", prompt: "assignment one" }),
+        ctx.run("undefined", {
+          get agent() { return ++agentReads === 1 ? "test" : "missing"; },
+          prompt: "assignment two",
+          name: undefined
+        })
+      ]);
+      return {};
+    };
+  `);
+  await until(() => f.runtime.get(id).children.length === 2);
+  await Promise.all(f.runtime.get(id).children.map((child) => f.complete(child)));
+  assert.equal((await f.settled(id)).status, "completed");
+  assert.equal(module.agentReads, 1);
+  assert.deepEqual(
+    open.mock.calls.map(({ arguments: [input] }) => [input.binding.agentName, input.name]),
+    [
+      ["test", "test"],
+      ["test", "test"],
+    ],
+  );
+});
+
+test("workflow reads an inherited name getter once and launches with its first value", async (t) => {
+  const f = await fixture(t);
+  const open = t.mock.method(f.panes, "open");
+  const { id, module } = await f.workflow(`
+    export let nameReads = 0;
+    export default async ctx => {
+      const input = Object.assign(Object.create({
+        get name() { return ++nameReads === 1 ? "  Review tests  " : "Wrong name"; }
+      }), { agent: "test", prompt: "assignment" });
+      return ctx.run("review", input);
+    };
+  `);
+  await until(() => f.runtime.get(id).children.length === 1);
+  const [child] = f.runtime.get(id).children;
+  await f.complete(child);
+  assert.equal((await f.settled(id)).status, "completed");
+  assert.equal(module.nameReads, 1);
+  assert.equal(open.mock.calls[0].arguments[0].name, "Review tests");
+});
+
+test("malformed workflow step inputs reject admissions, preserve keys and create no children", async (t) => {
+  const f = await fixture(t);
+  const open = t.mock.method(f.panes, "open");
+  const { id } = await f.workflow(`
+    import assert from "node:assert/strict";
+    export default async ctx => {
+      const input = { agent: "test", prompt: "assignment" };
+      const failure = new Error("input access failed");
+      const rejected = Symbol();
+      assert.throws(() => ctx.run("", input));
+      for (const [key, args, expected] of [
+        ["null", { ...input, name: null }, /^name/],
+        ["blank", { ...input, name: "   " }, /^name/],
+        ["inherited-null", Object.assign(Object.create({ name: null }), input), /^name/],
+        ["inherited-blank", Object.assign(Object.create({ name: "   " }), input), /^name/],
+        ["invalid-agent", { ...input, agent: "-bad" }, /^Unavailable agent -bad: .*name must be kebab-case/],
+        ["missing-prompt", { agent: "test" }],
+        ["null-input", null],
+        ["override", { ...input, name: "Review tests", model: "wrong" }],
+        ["throw-agent", { ...input, get agent() { throw failure; } }, failure],
+        ["throw-prompt", { ...input, get prompt() { throw failure; } }, failure],
+        ["throw-name", { ...input, get name() { throw failure; } }, failure],
+        ["enumerate", new Proxy(input, { ownKeys() { throw failure; } }), failure]
+      ]) {
+        const result = await ctx.run(key, args).catch(error => {
+          if (expected instanceof RegExp) assert.match(error.message, expected);
+          else if (expected) assert.equal(error, expected);
+          else assert.equal(error.constructor, Error);
+          return rejected;
+        });
+        assert.equal(result, rejected, key);
+        assert.throws(() => ctx.run(key, input));
+      }
+      return {};
+    };
+  `);
+  const task = await f.settled(id);
+  assert.equal(task.status, "completed", task.status === "failed" ? task.error : undefined);
+  assert.deepEqual(task.children, []);
+  assert.ok(f.history.every((entry) => entry.kind === "workflow"));
+  assert.equal(open.mock.callCount(), 0);
+});
+for (const [label, call] of [
+  ["empty key", 'ctx.run("", { agent: "test", prompt: "assignment" })'],
+  ["missing prompt", 'ctx.run("step", { agent: "test" })'],
+])
+  test("workflow fails on an uncaught " + label, async (t) => {
+    const f = await fixture(t);
+    const { id } = await f.workflow("export default ctx => " + call + ";");
+    const task = await f.settled(id);
+    assert.equal(task.status, "failed");
     assert.deepEqual(task.children, []);
+    assert.ok(f.history.every((entry) => entry.kind === "workflow"));
   });
+
+test("ctx.run rejects a non-string agent without reading the prompt", async (t) => {
+  const f = await fixture(t);
+  const { id, module } = await f.workflow(`
+    export let promptReads = 0;
+    export default ctx => ctx.run("invalid", {
+      agent: 42,
+      get prompt() { promptReads++; throw new Error("prompt getter evaluated"); }
+    });
+  `);
+  const task = await f.settled(id);
+  assert.ok(task.status === "failed");
+  assert.match(task.error, /accepts only agent, prompt and name/);
+  assert.equal(module.promptReads, 0);
+  assert.deepEqual(task.children, []);
+});
 test("settled workflow callbacks cannot admit new children", async (t) => {
   const f = await fixture(t),
     { id, module } = await f.workflow(

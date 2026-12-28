@@ -31,6 +31,8 @@ import {
   type RunOutcome,
   type TaskSummary,
   type WorkflowContext,
+  parseSessionName,
+  type SessionName,
 } from "./types.ts";
 
 type ChildBinding = { channel?: Channel<ChildMethods>; ready: boolean; exiting: boolean };
@@ -40,7 +42,7 @@ type ChildResource = {
   listener?: Awaited<ReturnType<typeof listen>>;
   binding?: ChildBinding;
   candidate?: Channel<ChildMethods>;
-  launch?: { agent: AgentDefinition; directory: string };
+  launch?: { agent: AgentDefinition; directory: string; name: SessionName };
   prompt?: string;
   initialized: boolean;
   dispatched: boolean;
@@ -335,6 +337,7 @@ export class Runtime {
             kind: "child",
             connection: task.connection,
             ...(task.parentTaskId ? { parentTaskId: task.parentTaskId } : {}),
+            ...(task.initialName === undefined ? {} : { initialName: task.initialName }),
           }
         : { ...base, kind: "workflow" };
     });
@@ -342,19 +345,20 @@ export class Runtime {
   async start(
     agentName: string,
     prompt: string,
+    name: unknown,
     parentTaskId?: string,
     signal = this.lifetime.signal,
-  ): Promise<string> {
+  ): Promise<{ taskId: string; initialName: SessionName }> {
+    const suppliedName = parentTaskId !== undefined && name === undefined ? undefined : parseSessionName(name);
     const [agent, limit] = await Promise.all([this.catalog.agent(agentName), this.catalog.limit()]);
+    const initialName = suppliedName ?? parseSessionName(agent.name);
     signal.throwIfAborted();
     this.lifetime.signal.throwIfAborted();
     if (parentTaskId) this.requireVisible(parentTaskId);
     if (parentTaskId && terminal(this.owned(parentTaskId))) throw new Error("Workflow has already settled");
     this.limit = limit;
-    const taskId = randomUUID(),
-      sessionId = randomUUID();
-    const task: ChildTask = {
-      taskId,
+    const task: ChildTask & { readonly initialName: SessionName } = {
+      taskId: randomUUID(),
       kind: "child",
       parentSessionId: this.host.sessionId,
       ...(parentTaskId ? { parentTaskId } : {}),
@@ -366,12 +370,26 @@ export class Runtime {
       agent: agent.name,
       model: agent.model,
       cwd: this.host.cwd,
-      sessionId,
+      sessionId: randomUUID(),
+      initialName,
     };
     this.save(task, [stateOf(task)], { initial: true });
-    this.resource(taskId, { agent, prompt });
+    this.live.set(task.taskId, {
+      identity: {
+        taskId: task.taskId,
+        parentSessionId: task.parentSessionId,
+        sessionId: task.sessionId,
+        agentName: task.agent,
+        model: task.model,
+      },
+      controller: new AbortController(),
+      initialized: false,
+      dispatched: false,
+      prompt,
+      launch: { agent, directory: this.host.instructionDirectory, name: task.initialName },
+    });
     this.pump();
-    return taskId;
+    return { taskId: task.taskId, initialName: task.initialName };
   }
   private eligible(task: ChildTask): boolean {
     return (
@@ -439,23 +457,6 @@ export class Runtime {
     if (child && !child.dispatched) this.cancelInitialization(child);
     if (task.kind === "workflow" || !task.parentTaskId) this.announce(task.taskId, true, "outcome");
     this.pump();
-  }
-  private resource(id: string, launch: { agent: AgentDefinition; prompt: string }): void {
-    const task = this.child(id);
-    this.live.set(id, {
-      identity: {
-        taskId: id,
-        parentSessionId: task.parentSessionId,
-        sessionId: task.sessionId,
-        agentName: launch.agent.name,
-        model: launch.agent.model,
-      },
-      controller: new AbortController(),
-      initialized: false,
-      dispatched: false,
-      prompt: launch.prompt,
-      launch: { agent: launch.agent, directory: this.host.instructionDirectory },
-    });
   }
   private cancelInitialization(child: ChildResource): void {
     child.controller.abort();
@@ -656,6 +657,7 @@ export class Runtime {
         binding: { ...child.identity, endpoint },
         agent: launch.agent,
         directory: launch.directory,
+        name: launch.name,
         diagnostic: (message) => this.host.diagnostic(message),
         cwd: this.child(id).cwd,
         signal: AbortSignal.any([child.controller.signal, this.lifetime.signal]),
@@ -1230,21 +1232,26 @@ export class Runtime {
     controller: AbortController,
   ): Promise<void> {
     const keys = new Set<string>();
-    const admissions: Promise<string>[] = [];
+    const admissions: Promise<unknown>[] = [];
     const context = workflowContext(controller.signal, (key, input) => {
       if (typeof key !== "string" || !key || keys.has(key))
         throw new Error("Workflow step keys must be nonempty and unique: " + key);
       keys.add(key);
-      if (
-        !input ||
-        typeof input.agent !== "string" ||
-        typeof input.prompt !== "string" ||
-        Object.keys(input).some((k) => k !== "agent" && k !== "prompt")
-      )
-        throw new Error("ctx.run accepts only agent and prompt");
-      const admission = this.start(input.agent, input.prompt, id, controller.signal);
+      // After reservation, input and launch errors must reject the tracked promise, not throw from ctx.run.
+      const admission = (async () => {
+        const invalidInput = "ctx.run accepts only agent, prompt and name";
+        const agent = input?.agent;
+        if (typeof agent !== "string") throw new Error(invalidInput);
+        const prompt = input.prompt;
+        if (
+          typeof prompt !== "string" ||
+          Object.keys(input).some((k) => k !== "agent" && k !== "prompt" && k !== "name")
+        )
+          throw new Error(invalidInput);
+        return this.start(agent, prompt, input.name, id, controller.signal);
+      })();
       admissions.push(admission);
-      const promise = admission.then((child) => this.outcome(child));
+      const promise = admission.then(({ taskId }) => this.outcome(taskId));
       void promise.catch(() => {});
       return promise;
     });
