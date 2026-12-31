@@ -2,8 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs, { mkdir, readFile, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
-import { dirname, isAbsolute, join } from "node:path";
+import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { inspect, isDeepStrictEqual } from "node:util";
 
 import {
   createAgentSession,
@@ -40,8 +41,19 @@ import {
 const launchInput = { binding, agent, diagnostic: assert.fail, name: parseSessionName("Check parser tests") };
 const managedParent = { env: "1", pane: "parent:p1", workspace: "parent-workspace" };
 const coreChild = { address: "t7", parent: "t1", state: "live", labels: { "shepard.task": binding.taskId } };
+const developmentExports = {
+  PWD: "/parent shell",
+  NIX_CFLAGS_COMPILE: "-O2 -I/project/include",
+  SHEPARD_TEST_VALUE: "a value with spaces = kept",
+  SHEPARD_TEST_EMPTY: "",
+  PI_CODING_AGENT_DIR: "/parent pi config",
+  PI_PACKAGE_DIR: "/parent pi package",
+  TMUX: "parent-tmux",
+  ZELLIJ: "parent-zellij",
+};
 
 test("Herdr targets each parent workspace and owns distinct root panes", async (t) => {
+  for (const [key, value] of Object.entries(developmentExports)) testEnv(t, key, value);
   const directory = join(await tempDir(t), "parent-session"),
     commands: string[][] = [],
     owned: string[] = [];
@@ -84,7 +96,7 @@ test("Herdr targets each parent workspace and owns distinct root panes", async (
       (resource) => owned.push(resource.id),
     );
     const slash = agent.model.indexOf("/");
-    assert.deepEqual(commands.slice(index * 2), [
+    const expectedCommands = [
       [
         "tab",
         "create",
@@ -122,8 +134,11 @@ test("Herdr targets each parent workspace and owns distinct root panes", async (
         "-e",
         shepardEntry,
       ],
-    ]);
+    ];
+    // Do not print command arguments if a regression adds inherited exports.
+    assert.ok(isDeepStrictEqual(commands.slice(index * 2), expectedCommands), "unexpected TUI commands");
   }
+  for (const [key, value] of Object.entries(developmentExports)) assert.equal(process.env[key], value, key);
   const beforeClose = commands.length;
   for (const [index, { herdr }] of launches.entries())
     await herdr.close({ kind: "pane", id: owned[index], open: true }, binding.taskId);
@@ -1084,55 +1099,11 @@ for (const [label, caller, host] of [
   ["partial TUI", { env: "1", pane: "parent:p1" }, "invalid"],
 ] as const)
   test("selects parent host: " + label, async (t) => {
-    const prepend = [];
-    if (label === "core only") {
-      const notFile = await tempDir(t),
-        notExecutable = await tempDir(t);
-      await mkdir(join(notFile, "pi"));
-      await writeFile(join(notExecutable, "pi"), "", { mode: 0o600 });
-      prepend.push(notFile, notExecutable);
-    }
-    const { directory, pi, tui } = await launchFixture(t, prepend);
-    const core = t.mock.fn(async (program: string, args: string[], input: string, timeout: number) => {
-      assert.equal(program, "hc");
-      assert.deepEqual(args, ["connect"]);
-      assert.equal(timeout, 35_000);
-      assert.ok(input.endsWith("\n"));
-      assert.deepEqual(JSON.parse(input), {
-        jsonrpc: "2.0",
-        id: 1,
-        method: "terminal.run",
-        params: {
-          argv: [
-            pi,
-            "--session-id",
-            binding.sessionId,
-            "--name",
-            "Check parser tests",
-            "--provider",
-            "p",
-            "--model",
-            "m",
-            "--tools",
-            nativeTools(agent.tools),
-            "--append-system-prompt",
-            join(directory, binding.taskId + ".md"),
-            "-e",
-            shepardEntry,
-          ],
-          cwd: "/project space",
-          parent: "terminal" in caller ? caller.terminal : undefined,
-          no_notify: true,
-          labels: { "shepard.task": binding.taskId },
-          env: { SHEPARD_BINDING: JSON.stringify(binding), PI_PERMISSION_DELEGATION_REQUIRED: "1" },
-        },
-      });
-      return JSON.stringify({
-        jsonrpc: "2.0",
-        id: 1,
-        result: { ...coreChild, parent: "terminal" in caller ? caller.terminal : undefined },
-      });
-    });
+    const { directory, tui } = await launchFixture(t);
+    const parent = "terminal" in caller ? caller.terminal : undefined;
+    const core = t.mock.fn(async (_program: string, _args: string[], _input: string) =>
+      JSON.stringify({ jsonrpc: "2.0", id: 1, result: { ...coreChild, parent } }),
+    );
     const herdr = new Herdr(tui, caller, core);
     const owned: unknown[] = [];
     const open = () =>
@@ -1152,8 +1123,94 @@ for (const [label, caller, host] of [
         ? []
         : [host === "core" ? { kind: "terminal", id: "t7", open: true } : { kind: "pane", id: "p9", open: true }],
     );
-    if (host === "core") assert.ok((await stat(join(directory, binding.taskId + ".md"))).isFile());
+    if (host === "core") assert.equal(JSON.parse(core.mock.calls[0].arguments[2]).params.parent, parent);
   });
+
+test("core forwards launch exports, except parent identity, in terminal.run env", async (t) => {
+  const root = await tempDir(t);
+  const projectBin = join(root, "project", "bin"),
+    systemBin = join(root, "system", "bin");
+  for (const bin of [projectBin, systemBin]) {
+    await mkdir(bin, { recursive: true });
+    await writeFile(join(bin, "tool"), "", { mode: 0o700 });
+  }
+  // Pi lookup must skip directories and non-executable files.
+  await mkdir(join(projectBin, "pi"));
+  await writeFile(join(systemBin, "pi"), "", { mode: 0o600 });
+  const { directory, pi, tui } = await launchFixture(t, [projectBin, systemBin]);
+  const excluded = `
+    HC_TERMINAL_ID HC_TERMINAL_SOCKET HC_SCOPE HERDR_ENV HERDR_PANE_ID HERDR_TAB_ID HERDR_WORKSPACE_ID
+    HERDR_SOCKET_PATH HERDR_STARTUP_CWD TERM COLORTERM TERM_PROGRAM TERM_PROGRAM_VERSION XTVERSION OSC7577_TOKEN
+    PI_SESSION_ID PI_SESSION_FILE PI_PROVIDER PI_MODEL PI_REASONING_LEVEL PI_SUBAGENT_PARENT_SESSION PI_SCRATCHPAD_DIR
+  `
+    .trim()
+    .split(/\s+/);
+  const exports = {
+    ...developmentExports,
+    ...Object.fromEntries(excluded.map((key) => [key, "parent-" + key])),
+    SHEPARD_BINDING: "stale parent binding",
+    PI_PERMISSION_DELEGATION_REQUIRED: "0",
+  };
+  for (const [key, value] of Object.entries(exports)) testEnv(t, key, value);
+  const expectedPath = [projectBin, systemBin, dirname(pi)].join(delimiter);
+  const instructions = join(directory, binding.taskId + ".md");
+  const core = t.mock.fn(async (_program: string, _args: string[], _input: string, _timeout: number) =>
+    JSON.stringify({ jsonrpc: "2.0", id: 1, result: coreChild }),
+  );
+  await new Herdr(tui, { terminal: coreChild.parent }, core).open(
+    { ...launchInput, cwd: "/project space", directory },
+    () => {},
+  );
+  assert.equal(core.mock.callCount(), 1);
+  assert.equal(tui.mock.callCount(), 0);
+  const [program, args, input, timeout] = core.mock.calls[0].arguments;
+  assert.equal(program, "hc");
+  assert.ok(args.length === 1 && args[0] === "connect", "unexpected hc arguments");
+  assert.equal(timeout, 35_000);
+  assert.ok(input.endsWith("\n"));
+  const {
+    params: { env, ...params },
+    ...envelope
+  } = JSON.parse(input);
+  const expectedRequest = {
+    jsonrpc: "2.0",
+    id: 1,
+    method: "terminal.run",
+    params: {
+      argv: [
+        pi,
+        "--session-id",
+        binding.sessionId,
+        "--name",
+        launchInput.name,
+        "--provider",
+        "p",
+        "--model",
+        "m",
+        "--tools",
+        nativeTools(agent.tools),
+        "--append-system-prompt",
+        instructions,
+        "-e",
+        shepardEntry,
+      ],
+      cwd: "/project space",
+      parent: coreChild.parent,
+      no_notify: true,
+      labels: { "shepard.task": binding.taskId },
+    },
+  };
+  // Do not print request data if a regression puts exports outside env.
+  assert.ok(isDeepStrictEqual({ ...envelope, params }, expectedRequest), "unexpected terminal.run request outside env");
+  assert.equal(env.PATH, expectedPath);
+  for (const [key, value] of Object.entries(developmentExports)) assert.equal(env[key], value, key);
+  for (const key of excluded) assert.equal(Object.hasOwn(env, key), false, key);
+  assert.equal(env.SHEPARD_BINDING, JSON.stringify(binding));
+  assert.equal(env.PI_PERMISSION_DELEGATION_REQUIRED, "1");
+  assert.equal(process.env.PATH, expectedPath);
+  for (const [key, value] of Object.entries(exports)) assert.equal(process.env[key], value, key);
+  assert.ok((await stat(instructions)).isFile());
+});
 test("core does not run a terminal after cancellation before native handoff", async (t) => {
   const { directory, tui } = await launchFixture(t);
   const core = t.mock.fn(async () => assert.fail("unexpected native handoff"));
@@ -1205,6 +1262,8 @@ for (const [label, failure, diagnostic] of [
   ["unknown error kind", { kind: "unexpected_kind" }, /native RPC error/],
 ] as const)
   test("core reports " + label + " once without leaking its environment", async (t) => {
+    const credential = "synthetic-core-credential";
+    testEnv(t, "SHEPARD_TEST_CREDENTIAL", credential);
     const { directory, pi, tui } = await launchFixture(t);
     if (!failure) await unlink(pi);
     const core = t.mock.fn(async (_program: string, _args: string[], input: string) => {
@@ -1219,14 +1278,22 @@ for (const [label, failure, diagnostic] of [
     await assert.rejects(
       herdr.open({ ...launchInput, cwd: ".", directory }, () => assert.fail("unexpected ownership")),
       (error: Error) => {
-        assert.match(error.message, diagnostic);
-        assert.doesNotMatch(String(error), /SHEPARD_BINDING|PERMISSION_DELEGATION_REQUIRED/);
-        assert.equal(error.cause, undefined);
+        assert.ok(diagnostic.test(error.message), "unexpected core failure category");
+        assert.ok(!/SHEPARD_BINDING|PERMISSION_DELEGATION_REQUIRED/.test(String(error)), "launch identity in error");
+        assert.ok(!inspect(error, { depth: null }).includes(credential), "inherited credential in error");
+        assert.ok(error.cause === undefined, "native cause must not be exposed");
         return true;
       },
     );
     assert.equal(core.mock.callCount(), failure ? 1 : 0);
     assert.equal(tui.mock.callCount(), 0);
+    if (failure) {
+      const [program, args, input] = core.mock.calls[0].arguments;
+      const { argv, env } = JSON.parse(input).params;
+      assert.ok(env.SHEPARD_TEST_CREDENTIAL === credential, "credential must reach core via env");
+      assert.ok(!JSON.stringify([program, args]).includes(credential), "inherited credential in hc arguments");
+      assert.ok(!JSON.stringify(argv).includes(credential), "inherited credential in Pi arguments");
+    }
   });
 test("core never searches the working directory for Pi when PATH is unset", async (t) => {
   const { directory, pi, tui } = await launchFixture(t);
@@ -1258,7 +1325,11 @@ for (const mode of ["empty", "relative", "absolute"] as const)
       await writeFile(expectedPi, "expected Pi", { mode: 0o700 });
       process.env.PATH = (mode === "absolute" ? cwd + "/" : "") + "current/../bin";
     }
-    t.mock.method(process, "cwd", () => cwd);
+    // Change PATH after lookup reads it, before the executable is resolved.
+    t.mock.method(process, "cwd", () => {
+      if (mode === "relative") process.env.PATH = "/changed-during-lookup";
+      return cwd;
+    });
     const core = t.mock.fn(async (_program: string, _args: string[], input: string) => {
       const executable = JSON.parse(input).params.argv[0];
       assert.ok(isAbsolute(executable));
@@ -1270,6 +1341,8 @@ for (const mode of ["empty", "relative", "absolute"] as const)
     await herdr.open({ ...launchInput, cwd: "/different-child-cwd", directory }, (resource) => owned.push(resource));
     assert.deepEqual(owned, [{ kind: "terminal", id: "t1b", open: true }]);
     assert.equal(core.mock.callCount(), 1);
+    if (mode === "relative")
+      assert.equal(JSON.parse(core.mock.calls[0].arguments[2]).params.env.PATH, "current/../bin");
   });
 test("core reports cancellation when Pi lookup fails after cancellation", async (t) => {
   const { directory, pi, tui } = await launchFixture(t);

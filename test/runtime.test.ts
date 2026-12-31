@@ -1125,6 +1125,8 @@ function coreHistory(taskId: string, address = "t7") {
 }
 
 test("core direct and queued workflow children dispatch once after native startup and current readiness", async (t) => {
+  for (const key of Object.keys(process.env)) if (/^(?:IN_NIX_|NIX_|DIRENV_)/.test(key)) testEnv(t, key);
+  testEnv(t, "SHEPARD_TEST_EXPORT", "before queue release");
   const f = await coreRuntime(t, { limit: 1, permissionDelay: true });
   const submitted = observeAssignments(t, f);
   const timeout = t.mock.method(AbortSignal, "timeout");
@@ -1135,6 +1137,7 @@ test("core direct and queued workflow children dispatch once after native startu
   const nested = f.runtime.get(workflow).children[0];
   assert.equal(f.runtime.get(nested).status, "queued");
   assert.equal(f.runs.size, 1);
+  process.env.SHEPARD_TEST_EXPORT = "";
   f.releasePermission.get(direct)!();
   await until(() => f.runtime["live"].get(direct)?.binding?.ready === true);
   assert.deepEqual(submitted, [], "readiness alone does not submit an assignment");
@@ -1163,14 +1166,15 @@ test("core direct and queued workflow children dispatch once after native startu
   assert.deepEqual(directChild.messages, [directLaunch.prompt]);
   assert.deepEqual(nestedChild.messages, [workflowLaunch.prompt]);
   assert.equal(f.core.mock.callCount(), 2);
-  for (const [index, [id, name]] of [
-    [direct, directLaunch.name],
-    [nested, workflowLaunch.name],
+  for (const [index, [id, name, expectedExport]] of [
+    [direct, directLaunch.name, "before queue release"],
+    [nested, workflowLaunch.name, ""],
   ].entries()) {
     const task = f.runtime.get(id);
     assert.ok(task.kind === "child");
     assert.deepEqual(task.resource, { kind: "terminal", id: "t" + (7 + index), open: true });
     const { argv, env, labels, parent } = JSON.parse(f.core.mock.calls[index].arguments[2]).params;
+    assert.equal(env.SHEPARD_TEST_EXPORT, expectedExport);
     assertLaunchArgs(argv, 1, name, task.sessionId);
     assert.equal(parent, "t1");
     assert.deepEqual(labels, { "shepard.task": id });
@@ -1188,6 +1192,25 @@ test("core direct and queued workflow children dispatch once after native startu
     ]);
   }
   assert.deepEqual(f.closed, []);
+});
+
+test("core launch failure keeps inherited credentials out of task history and inspection", async (t) => {
+  const credential = "synthetic-runtime-credential";
+  testEnv(t, "SHEPARD_TEST_CREDENTIAL", credential);
+  const f = await coreRuntime(t);
+  f.core.mock.mockImplementation(async (_program, _args, input) =>
+    JSON.stringify({ jsonrpc: "2.0", id: 1, error: { message: input, data: { kind: "spawn_failed" } } }),
+  );
+  const id = await f.start("never dispatch");
+  const task = await f.settled(id);
+  assert.ok(task.status === "failed" && /terminal\.run failed: spawn_failed/.test(task.error));
+  assert.equal(f.core.mock.callCount(), 1);
+  const { env } = JSON.parse(f.core.mock.calls[0].arguments[2]).params;
+  assert.ok(env.SHEPARD_TEST_CREDENTIAL === credential, "credential must reach core via env");
+  assert.ok(!JSON.stringify(f.runtime.get(id)).includes(credential), "inherited credential in inspection");
+  assert.ok(!JSON.stringify(f.history).includes(credential), "inherited credential in task history");
+  assert.ok(!JSON.stringify(f.diagnostics).includes(credential), "inherited credential in host diagnostics");
+  assert.equal(f.restore().get(id).status, "failed");
 });
 
 for (const [scenario, reply, expected] of [

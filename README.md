@@ -14,13 +14,20 @@ Shepard does not install, upgrade, or edit the permission package.
 - **Herdr core (with or without Desktop):** Run the parent Pi inside a terminal started by core, which sets
   `HC_TERMINAL_ID`. A nonempty value selects local core even if TUI markers are present. Requires `hc` and `pi` on the
   parent's PATH, with the Pi path usable by core. Shepard uses `hc connect` with `terminal.run` for startup and
-  `terminal.get` / `terminal.kill` for close (hc 0.1.20). Desktop and the TUI CLI are not required. Shepard supplies the
-  binding and required-permission marker; other child environment comes from core, not the parent Pi. Put any required
-  environment-based configuration where the core daemon can see it. Shepard supports local core terminals only.
+  `terminal.get` / `terminal.kill` for close (hc 0.1.20). Desktop and the TUI CLI are not required. Shepard supports
+  local core terminals only. Start Pi in the development environment you want its children to use. At launch, Shepard
+  sends the parent Pi's current exports as overrides for direct and workflow children. These override core defaults,
+  including with empty values, and preserve `PATH` order. Core-only values can remain. Core can adjust the result after
+  merging, for example by setting `PWD` from the requested working directory. Shepard omits the parent's Herdr terminal
+  and pane context, core-managed terminal identity and resume values, and Pi session, scratchpad and active model
+  metadata. Ordinary Pi configuration still passes through, and Shepard sets the child's own binding and
+  required-permission marker.
 - **Herdr TUI:** Otherwise, the parent needs `HERDR_ENV=1` and nonempty `HERDR_PANE_ID` and `HERDR_WORKSPACE_ID`. The
   `herdr` CLI must support `tab create --workspace <id> --cwd <path> --env <KEY=VALUE> --no-focus` (repeatable `--env`)
   and return `result.root_pane.pane_id` as a string, as observed in Herdr 0.9.5. Automatic cleanup also needs
-  `herdr pane process-info --pane <id>` with native foreground process evidence. Core is not required.
+  `herdr pane process-info --pane <id>` with native foreground process evidence. Core is not required. Shepard does not
+  add parent exports to TUI commands; it still supplies only the child's binding and required-permission marker as
+  explicit environment overrides.
 
 Catalog access needs neither host. Missing parent identity fails at admission before bridge setup. Native failures never
 fall back to another host, workspace or pane layout.
@@ -125,6 +132,10 @@ Installed agents, workflows, extensions, and allowed general-purpose execution t
 Native tool configuration and JSON schemas are **not OS isolation**. Workflows have full host-process authority, not a
 JavaScript sandbox. Model-facing calls cannot install code, override agent policy, or decide permissions.
 pi-permission-system owns human approvals and their lifecycle.
+
+For core launches, review what you export before starting Pi. Core and its children receive exported credentials, and
+child extensions and tools can read them. Core persists the overrides, including credentials, in its private terminal
+state. Shepard does not put the overrides in command arguments, task history, inspection output, or launch diagnostics.
 
 ## Interactive startup and native semantics
 

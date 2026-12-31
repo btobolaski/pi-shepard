@@ -386,13 +386,40 @@ export class Herdr implements NativeAdapter {
     ];
     if (host.kind === "core") {
       const parent = host.terminal;
+      const parentEnv = { ...process.env };
       // Bare "pi" can select an operator template and turn every flag into a first message.
       const executable = await piExecutable(signal);
       signal?.throwIfAborted();
+      // Let core and the child Pi establish their own identities. Keep ordinary exports, including Pi configuration.
+      for (const key of [
+        "HC_TERMINAL_ID",
+        "HC_TERMINAL_SOCKET",
+        "HC_SCOPE",
+        "HERDR_ENV",
+        "HERDR_PANE_ID",
+        "HERDR_TAB_ID",
+        "HERDR_WORKSPACE_ID",
+        "HERDR_SOCKET_PATH",
+        "HERDR_STARTUP_CWD",
+        "TERM",
+        "COLORTERM",
+        "TERM_PROGRAM",
+        "TERM_PROGRAM_VERSION",
+        "XTVERSION",
+        "OSC7577_TOKEN",
+        "PI_SESSION_ID",
+        "PI_SESSION_FILE",
+        "PI_PROVIDER",
+        "PI_MODEL",
+        "PI_REASONING_LEVEL",
+        "PI_SUBAGENT_PARENT_SESSION",
+        "PI_SCRATCHPAD_DIR",
+      ])
+        delete parentEnv[key];
       const result = await this.coreTerminal("run", {
         argv: [executable, ...piArgs],
         cwd,
-        env,
+        env: { ...parentEnv, ...env },
         parent,
         labels: { "shepard.task": binding.taskId },
         no_notify: true,
